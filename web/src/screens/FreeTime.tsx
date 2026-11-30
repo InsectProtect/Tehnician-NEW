@@ -240,3 +240,29 @@ export function FreeSettingsPanel() {
     </div>
   );
 }
+
+/** v120: блок «Свободное время» убран; осталась только настройка подсказки «Кто ближе» (хранится в free_cfg). */
+export function GeoAssignPanel() {
+  const toast = useToast();
+  const [s, setS] = useState<FreeCfg | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { api.freeSettings().then((r) => setS(r.settings)).catch((e: Error) => toast(e.message, 'error')); }, [toast]);
+  if (!s) return <div className="flex justify-center py-4"><Spinner /></div>;
+  async function save() {
+    setBusy(true);
+    try { const r = await api.saveFreeSettings(s!); setS(r.settings); haptic.success(); toast('Сохранено', 'ok'); }
+    catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(false); }
+  }
+  return (
+    <div className="flex flex-col gap-3">
+      <Toggle label="💡 Подсказка «Кто ближе»" checked={s.geo_on !== false} onChange={(v) => setS({ ...s, geo_on: v })} />
+      <div className="px-1 text-[12.5px] leading-snug text-muted">Под новой заявкой в группе бот подсказывает, кому из дезинсекторов ближе по маршруту (время не меняется), и предупреждает, если адрес не нашёлся на карте.</div>
+      {s.geo_on !== false && (
+        <Field label="Подсказывать, если экономия от, км">
+          <Input inputMode="numeric" value={String(s.geo_min_km ?? 5)} onChange={(e) => setS({ ...s, geo_min_km: Number(e.target.value.replace(',', '.')) || 0 })} />
+        </Field>
+      )}
+      <Button variant="secondary" loading={busy} onClick={save}>Сохранить</Button>
+    </div>
+  );
+}
