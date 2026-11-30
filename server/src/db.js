@@ -524,6 +524,9 @@ const MIGRATIONS = [
   'ALTER TABLE visits ADD COLUMN time_ref TEXT',
   // v97: откуда подставлены препараты (object — прошлый выезд на объект, tech — свой набор, common — набор компании)
   "ALTER TABLE visits ADD COLUMN products_src TEXT NOT NULL DEFAULT ''",
+  // v119: таймер обработки — фактические минуты и причина раннего закрытия
+  'ALTER TABLE visits ADD COLUMN work_min INTEGER',
+  "ALTER TABLE visits ADD COLUMN early_reason TEXT NOT NULL DEFAULT ''",
   // v89: пунктуальность менеджеров
   "CREATE TABLE IF NOT EXISTS attend_days (tg_id TEXT NOT NULL, day TEXT NOT NULL, in_at TEXT, in_mode TEXT NOT NULL DEFAULT '', in_dist REAL, late_min INTEGER NOT NULL DEFAULT 0, out_at TEXT, out_dist REAL, early_min INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'ok', reason TEXT NOT NULL DEFAULT '', excused INTEGER NOT NULL DEFAULT 0, decided_by TEXT NOT NULL DEFAULT '', PRIMARY KEY (tg_id, day))",
   "CREATE TABLE IF NOT EXISTS attend_off (id TEXT PRIMARY KEY, tg_id TEXT NOT NULL, from_day TEXT NOT NULL, to_day TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'off', note TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)",

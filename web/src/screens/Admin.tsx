@@ -20,6 +20,7 @@ import { GuardSettingsPanel, GuardWidget } from './Guard';
 import { LiveWidget } from './Play';
 import { QuestsSettingsPanel } from './QuestsSettings';
 import { FreeSettingsPanel, FreeTimeCard } from './FreeTime';
+import { WorkTimerSettings } from '../components/WorkTimer';
 import { PointsEditor } from '../components/PointsEditor';
 import { MediaGallery, MediaReviewWidget } from '../components/MediaUpload';
 import {
@@ -364,6 +365,11 @@ function Settings({ onConfigChanged }: { onConfigChanged: () => void }) {
       {cfg.user.isOwner && (
         <Collapse id="free-time" title="🗓 Свободное время" hint="Рабочие часы, длительность выезда, дорога — для окон под заявки">
           <FreeSettingsPanel />
+        </Collapse>
+      )}
+      {cfg.user.isOwner && (
+        <Collapse id="work-timer" title="⏱ Таймер обработки" hint="Минимальное время до закрытия акта, своё для каждого вида обработки">
+          <WorkTimerSettings />
         </Collapse>
       )}
       {f?.game !== false && can(cfg, 'settings') && (

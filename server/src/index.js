@@ -3411,6 +3411,9 @@ route('GET', '/api/visits/:id', async ({ params, user }) => {
       suggest_stations: v.status === 'open' && v.stations_only == null && rows.filter((r) => !Number(r.prepared)).length > 0,
       prev_products: v.status === 'open' ? await prevProducts(v) : [],
       products_src: v.products_src || '',
+      work_min_need: v.status === 'open' ? await workMinFor(v) : 0,
+      work_min: v.work_min == null ? null : Number(v.work_min),
+      early_reason: v.early_reason || '',
       annul_pending: Boolean(Number(v.annul_req)),
       annul_reason: v.annul_reason || '',
       can_annul: v.status === 'done' && (user.isAdmin || (v.tech_tg_id === user.id && !Number(v.annul_req))),
@@ -4177,11 +4180,56 @@ function parsePayment(body, v) {
   return { payment: kind, pay_amount: amount, pay_note: str(body.pay_note, 200) };
 }
 
+// ---------- v119: таймер обработки — акт закрывается не раньше минимума (настройка work_timer) ----------
+const WORK_TIMER_DEF = { on: true, def: 15, per: {}, stations: 10, big_m2: 150, big_add: 10 };
+async function workTimerCfg() {
+  const c = { ...WORK_TIMER_DEF, ...((await getSetting('work_timer', null)) || {}) };
+  const n = (x, d, a, b) => (Number.isFinite(Number(x)) ? Math.max(a, Math.min(b, Math.round(Number(x)))) : d);
+  const per = {};
+  for (const [k, v] of Object.entries(c.per || {})) if (PROCEDURES.includes(k) && v !== '' && v != null) per[k] = n(v, 15, 0, 240);
+  return { on: c.on !== false, def: n(c.def, 15, 0, 240), per, stations: n(c.stations, 10, 0, 240), big_m2: n(c.big_m2, 150, 0, 100000), big_add: n(c.big_add, 10, 0, 240) };
+}
+/** Минимум минут для выезда (0 — без таймера: выключен, исправление акта, закрытие лида). */
+async function workMinFor(v, cfg = null) {
+  cfg = cfg || await workTimerCfg();
+  if (!cfg.on || Number(v.revision || 0) || v.lead_id || !v.started_at) return 0;
+  if (Number(v.quick) === 1 && Number(v.stations_only) === 1) return cfg.stations;
+  let m = cfg.per[v.procedure] ?? cfg.def;
+  if (cfg.big_m2 > 0 && cfg.big_add > 0 && v.task_id) {
+    const [t] = await db.query('SELECT area FROM tasks WHERE id = $1', [v.task_id]);
+    const a = Number(String(t?.area || '').replace(',', '.').match(/\d+(\.\d+)?/)?.[0] || 0);
+    if (a >= cfg.big_m2) m += cfg.big_add;
+  }
+  return m;
+}
+route('GET', '/api/admin/work-timer', async () => ({ settings: await workTimerCfg(), procedures: PROCEDURES }), { access: 'admin' });
+route('PUT', '/api/admin/work-timer', async ({ user, body }) => {
+  must(user.isOwner, 403, 'Только владелец');
+  await setSetting('work_timer', { ...(await workTimerCfg()), ...(body || {}) });
+  const s = await workTimerCfg();
+  await setSetting('work_timer', s);
+  await audit(user, 'Таймер обработки: настройки', '', s.on ? `минимум ${s.def} мин` : 'выключен');
+  return { settings: s };
+}, { access: 'admin' });
+
 route('POST', '/api/visits/:id/finish', async ({ params, body, req, user }) => {
   const v = await getWorkVisit(params.id, user);
   must(v.status === 'open', 409, 'Выезд уже завершён');
   const quick = Number(v.quick) === 1;
   const stationsOnly = quick && Number(v.stations_only) === 1;
+  // v119: минимальное время обработки; раньше — только с причиной (офису уходит уведомление)
+  const workMin = await workMinFor(v);
+  const workSec = Math.max(0, Math.round((Date.now() - new Date(v.started_at).getTime()) / 1000));
+  const earlyReason = str(body.early_reason, 300).trim();
+  const early = workMin > 0 && workSec < workMin * 60;
+  if (early) {
+    const left = workMin * 60 - workSec;
+    if (earlyReason.length < 3) {
+      const e = new HttpError(409, `Обработка идёт ${Math.floor(workSec / 60)} мин из ${workMin}. Завершить можно через ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} или укажите причину`);
+      e.extra = { code: 'too_early', left_sec: left, min: workMin };
+      throw e;
+    }
+  }
   let skipNote = '';
   if (stationsOnly) {
     // «Только станции»: вредители, заселённость — по обходу; непроверенные станции — с причиной
@@ -4247,8 +4295,16 @@ route('POST', '/api/visits/:id/finish', async ({ params, body, req, user }) => {
   await db.query('UPDATE visits SET payment = $1, pay_amount = $2, pay_note = $3 WHERE id = $4', [pay.payment, pay.pay_amount, pay.pay_note, v.id]);
   Object.assign(v, pay);
   if (Number(v.revision) > 0) await audit(user, 'Исправленный акт завершён', `№ ${actNumber(v)} · ${v.company_name}`, `ред. ${v.revision}`);
-  await db.query("UPDATE visits SET status = 'done', comment = $1, finished_at = $2 WHERE id = $3", [comment, finishedAt, v.id]);
+  await db.query("UPDATE visits SET status = 'done', comment = $1, finished_at = $2, work_min = $3, early_reason = $4 WHERE id = $5", [comment, finishedAt, Math.round(workSec / 60), early ? earlyReason : '', v.id]);
   await ensureActSeq(v);
+  if (early) {
+    const msg = `⏱ <b>Закрыто раньше времени</b>: ${Math.round(workSec / 60)} мин из ${workMin}\n👷 ${escHtml(v.tech_name || '')} · ${escHtml(v.company_name || v.address || '')}\n💬 ${escHtml(earlyReason)}`;
+    for (const o of await db.query("SELECT tg_id FROM users WHERE status = 'active' AND role IN ('admin', 'manager')")) {
+      addNotification(String(o.tg_id), 'info', msg.replace(/<[^>]+>/g, ''), { visit_id: v.id }).catch(() => {});
+      if (botEnabled) sendMessage(String(o.tg_id), msg).catch(() => {});
+    }
+    await audit(user, 'Акт закрыт раньше таймера', `№ ${actNumber(v)} · ${v.company_name || v.address || ''}`, `${Math.round(workSec / 60)} из ${workMin} мин: ${earlyReason}`);
+  }
 
   const rows = await visitRows(v);
   const checked = rows.filter((r) => r.status);

@@ -252,6 +252,9 @@ export type Visit = {
   stations_only?: boolean | null; suggest_stations?: boolean; prev_products?: string[];
   /** v97: откуда подставлены препараты: object — прошлый выезд на объект, tech — свой набор, common — набор компании */
   products_src?: '' | 'object' | 'tech' | 'common';
+  work_min_need?: number; // v119: минимум минут обработки (0 — без таймера)
+  work_min?: number | null;
+  early_reason?: string;
   premises: string[];
   reentry: string;
   reentry_custom: boolean;
@@ -648,3 +651,6 @@ export type FreeSlot = { from: string; to: string; min: number; prev: string };
 export type FreeTech = { tg: string; name: string; count: number; no_time: number; busy_min: number; busy: { from: string; to: string; label: string; task_no: number }[]; free: FreeSlot[] };
 export type FreeDay = { day: string; wd: number; label: string; date: string; off: boolean; techs: FreeTech[] };
 export type FreeTimeRes = { cfg: FreeCfg; now: string; today: string; days: FreeDay[]; best: (FreeSlot & { tg: string; name: string; day: string; label: string; date: string })[] };
+
+/** v119: таймер обработки. */
+export type WorkTimerCfg = { on: boolean; def: number; per: Record<string, number>; stations: number; big_m2: number; big_add: number };

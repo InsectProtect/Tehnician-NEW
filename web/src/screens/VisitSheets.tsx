@@ -14,6 +14,7 @@ import { LOC } from '../locale';
 import { ProductsPicker } from './ActData';
 import { PaymentPicker, defaultPayNote, defaultPayment, type PayState } from '../components/Payment';
 import { Button, Chips, Field, Input, Sheet, Stepper, TextArea, Toggle, cx, useToast } from '../components/ui';
+import { EarlyReason, useWorkTimer } from '../components/WorkTimer';
 
 /* ---------- Осмотр станции (электронный журнал) ---------- */
 
@@ -409,6 +410,10 @@ export function FinishSheet({ visitId, traps, visit, observations, fromLead, onC
   const pestOptions = cfg.pestsByProcedure?.[visit.procedure] ?? [];
   const st = Boolean(visit.stations_only); // «Только станции»: вредители и заселённость — по обходу
   const [skip, setSkip] = useState('');
+  // v119: таймер обработки — раньше минимума только с причиной
+  const wt = useWorkTimer(visit);
+  const [early, setEarly] = useState('');
+  const needEarly = wt.active && !wt.done && early.trim().length < 3;
   const missingAssessment = !st && visit.needs_assessment && (!visit.infestation || !visit.preparation || (pestOptions.length > 0 && !visit.pests.length));
   const photoCount = observations.reduce((n, o) => n + o.photos.length, 0);
   const softWarnings = (st
@@ -430,11 +435,12 @@ export function FinishSheet({ visitId, traps, visit, observations, fromLead, onC
     if (st && !checkedTraps.length) { haptic.error(); toast('Проверьте хотя бы одну станцию', 'error'); return; }
     if (needSkip) { haptic.error(); toast('Укажите, почему не проверены станции', 'error'); return; }
     if (noProducts) { haptic.error(); toast('Укажите препараты — они печатаются в акте', 'error'); return; }
+    if (needEarly) { haptic.error(); toast(`Обработка ещё идёт — завершить можно через ${Math.floor(wt.left / 60)}:${String(wt.left % 60).padStart(2, '0')} или укажите причину`, 'error'); return; }
     setBusy(true);
     try {
       // v97: геолокация на «Завершить», если при старте её не было
       const geo = visit.geo ? null : await quickLocation(6000);
-      const r = await api.finish(visitId, comment, { docs, signature: signature || undefined, payment: pay.payment, pay_amount: pay.amount, pay_note: pay.note.trim(), skip_reason: st ? skip.trim() : undefined, geo });
+      const r = await api.finish(visitId, comment, { docs, signature: signature || undefined, payment: pay.payment, pay_amount: pay.amount, pay_note: pay.note.trim(), skip_reason: st ? skip.trim() : undefined, early_reason: wt.active && !wt.done ? early.trim() : undefined, geo });
       haptic.success();
       if (r.office_none) toast('Выезд завершён · документы в офис не отправлялись');
       else if (r.office_error) toast(r.office_error, 'error');
@@ -452,6 +458,7 @@ export function FinishSheet({ visitId, traps, visit, observations, fromLead, onC
   return (
     <Sheet open onClose={onClose} title={fromLead ? 'Закрыть заявку' : 'Завершить выезд'}>
       {!cfg.isAdmin && !visit.revision && <QuestPath step={pay.payment ? 4 : 3} className="-mt-2 mb-4" />}
+      <EarlyReason visit={visit} value={early} onChange={setEarly} />
       {missingAssessment && (
         <div className="mb-5 flex gap-3 rounded-2xl bg-[#FF3B30]/10 p-4 text-[15px]">
           <AlertTriangle size={20} strokeWidth={1.75} className="mt-0.5 shrink-0 text-[#D70015] dark:text-[#FF453A]" />

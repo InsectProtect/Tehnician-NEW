@@ -21,6 +21,7 @@ import { playSound } from '../sounds';
 import { takePendingScan } from '../pendingScan';
 import { PlanSheet, StationEditSheet, deviceStyle } from './Plan';
 import { ActChecklist, ActStepBar, ActStepNav, type ActStep } from '../components/ActSteps';
+import { FinishLockLabel, WorkTimerCard, useWorkTimer } from '../components/WorkTimer';
 import { RouteSheet } from './Route';
 import { TrendSheet } from '../components/TrendSheet';
 import { dropOutboxItem, flushOutbox, isNetError, startOutbox, useOutbox, withPending } from '../offline';
@@ -73,6 +74,8 @@ export function VisitScreen({ id, onBack }: { id: string; onBack: () => void }) 
   const [slow, setSlow] = useState(false);
   // v94: офлайн-обход — осмотры без связи лежат в телефоне и отправляются сами
   const box = useOutbox(id);
+  // v119: таймер обработки (хук — до любых return)
+  const wt = useWorkTimer(data?.visit);
   const hasData = useRef(false);
   const load = useCallback(
     () => api.visit(id).then((d) => { hasData.current = true; setData(d); setLoadErr(''); }).catch((e: Error) => {
@@ -530,6 +533,7 @@ export function VisitScreen({ id, onBack }: { id: string; onBack: () => void }) 
       />
       {!cfg.isAdmin && isOpen && !visit.revision && !stepMode && <QuestPath step={2} className="mb-4" />}
       {stepMode && <ActStepBar steps={steps} current={cur} onGo={goStep} />}
+      {isOpen && <WorkTimerCard visit={visit} />}
       {isOpen && (unsent > 0 || box.failed.length > 0 || !box.online) && (
         <div data-panel className={cx('mb-4 rounded-2xl p-4', box.failed.length ? 'bg-[#D71921]/10' : 'bg-[#FF9500]/12')}>
           <div className="flex items-start gap-3">
@@ -973,8 +977,8 @@ export function VisitScreen({ id, onBack }: { id: string; onBack: () => void }) 
               return;
             }
             setSheet({ type: 'finish' });
-          }}>
-            {visit.lead_id ? 'Закрыть заявку' : visit.revision ? 'Сохранить исправленный акт' : 'Завершить выезд'}
+          }} variant={wt.active && !wt.done ? 'secondary' : undefined}>
+            {wt.active && !wt.done ? <FinishLockLabel left={wt.left} /> : visit.lead_id ? 'Закрыть заявку' : visit.revision ? 'Сохранить исправленный акт' : 'Завершить выезд'}
           </Button>
           {visit.can_delete && (
             <Button className="mt-2" variant="plain" onClick={() => setConfirm('delete')}>
