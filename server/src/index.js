@@ -4158,6 +4158,7 @@ const PAYMENTS = {
   transfer: { label: 'Перечисление (юрлицо)', icon: '🏦' },
   none: { label: 'Без оплаты — гарантия', icon: '🛡' },
   multi: { label: 'Обработка на несколько дней — оплата позже', icon: '📅' },
+  later: { label: 'Сумму уточнит офис', icon: '❓' }, // v129: сотрудник не знает сумму — офис вносит сам
 };
 const lei = (n) => `${Math.round(Number(n) * 100) / 100} лей`.replace('.', ',');
 function paymentText(v) {
@@ -4171,7 +4172,7 @@ function parsePayment(body, v) {
   const kind = str(body.payment, 20);
   // исправленный акт: оплату уже отметили при первом завершении — можно не выбирать заново
   if (!kind && Number(v.revision) > 0 && v.payment) return { payment: v.payment, pay_amount: v.pay_amount ?? null, pay_note: v.pay_note || '' };
-  must(PAYMENTS[kind], 400, 'Отметьте оплату: наличные, перечисление, гарантия или несколько дней');
+  must(PAYMENTS[kind], 400, 'Отметьте оплату: наличные, перечисление, гарантия, несколько дней или «Сумму уточнит офис»');
   let amount = null;
   if (kind === 'cash') {
     amount = Number(String(body.pay_amount ?? '').replace(',', '.').replace(/\s/g, ''));
@@ -4305,7 +4306,15 @@ route('POST', '/api/visits/:id/finish', async ({ params, body, req, user }) => {
       if (botEnabled) sendMessage(String(o.tg_id), msg).catch(() => {});
     }
     await audit(user, 'Акт закрыт раньше таймера', `№ ${actNumber(v)} · ${v.company_name || v.address || ''}`, `${Math.round(workSec / 60)} из ${workMin} мин: ${earlyReason}`);
+  }  // v129: «Сумму уточнит офис» — пометка админам/менеджерам
+  if (pay.payment === 'later') {
+    const msg = `❓ <b>Оплату уточнит офис</b>\n👷 ${escHtml(v.tech_name || '')} · ${escHtml(v.company_name || v.address || '')}${v.address && v.company_name ? `\n📍 ${escHtml(v.address)}` : ''}${pay.pay_note ? `\n💬 ${escHtml(pay.pay_note)}` : ''}\nСотрудник не указал сумму — уточните у клиента.`;
+    for (const o of await db.query("SELECT tg_id FROM users WHERE status = 'active' AND role IN ('admin', 'manager')")) {
+      addNotification(String(o.tg_id), 'info', msg.replace(/<[^>]+>/g, ''), { visit_id: v.id }).catch(() => {});
+      if (botEnabled) sendMessage(String(o.tg_id), msg).catch(() => {});
+    }
   }
+
 
   const rows = await visitRows(v);
   const checked = rows.filter((r) => r.status);
@@ -7713,9 +7722,29 @@ server.listen(PORT, async () => {
   fixTasksOnce().catch((e) => console.error('fixTasksOnce:', e.message));
   fixTask402().catch((e) => console.error('fixTask402:', e.message));
   annNightOnce().catch((e) => console.error('annNightOnce:', e.message));
+  closePosteiOnce().catch((e) => console.error('closePosteiOnce:', e.message));
 });
 
 /** v117: разовое объявление владельца дезинсекторам и специалистам (setting `ann_night_v117`). */
+/**
+ * v129: разово закрыть выезд по Str. Poștei 91 (заявка № 457) — не закрывался из-за выключенной кнопки в быстром акте.
+ * Закрывается обычным /finish от имени исполнителя; оплата — «Сумму уточнит офис»; в заявку — цена 800, 1 комн., этап 3/2.
+ */
+async function closePosteiOnce() {
+  if (await getSetting('close_postei_v129', null)) return;
+  await setSetting('close_postei_v129', { at: now() });
+  const VID = '1bc1f12d-21ac-4aae-a982-6e9919b12a33';
+  const [v] = await db.query('SELECT * FROM visits WHERE id = $1', [VID]);
+  if (!v || v.status !== 'open') return;
+  if (v.task_id) await db.query("UPDATE tasks SET price = COALESCE(price, 800), rooms = COALESCE(rooms, 1), stage = COALESCE(NULLIF(stage, ''), '3/2'), comment = CASE WHEN comment = '1 3/2 800' THEN '' ELSE comment END WHERE id = $1 AND task_no = 457", [v.task_id]);
+  const [row] = await db.query('SELECT * FROM users WHERE tg_id = $1', [String(v.tech_tg_id)]);
+  if (!row) return;
+  const r = routes.find((x) => x.method === 'POST' && x.re.test(`/api/visits/${VID}/finish`));
+  await r.handler({ params: { id: VID }, body: { payment: 'later', pay_note: 'по заявке 800 лей · закрыт офисом', early_reason: 'закрыт офисом' }, req: { headers: {} }, user: shapeUser(row), query: new URLSearchParams() });
+  await audit({ id: 'bot', name: 'Офис' }, 'Выезд закрыт офисом', 'Str. Poștei 91 · заявка № 457', 'кнопка «Завершить» была выключена в быстром акте (исправлено в v129)');
+  console.log('closePosteiOnce: done');
+}
+
 async function annNightOnce() {
   if (await getSetting('ann_night_v117', null)) return;
   await setSetting('ann_night_v117', now());

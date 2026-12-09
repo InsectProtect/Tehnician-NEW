@@ -295,6 +295,16 @@ export function RegisterSheet({ visitId, code, nextNumber, onClose, onRegistered
   const [busy, setBusy] = useState(false);
   const t = cfg.stationTargets.find((x) => x.id === target);
 
+  // v129: на кнопке — чего не хватает (вместо безликого «Завершить»)
+  const cashAmount = Number(pay.amount.replace(',', '.').replace(/\s/g, ''));
+  const blocker = missingAssessment ? 'Заполните оценку объекта'
+    : !pay.payment ? 'Выберите оплату ↑'
+      : pay.payment === 'cash' && !(cashAmount > 0) ? 'Введите сумму наличных ↑'
+        : noProducts ? 'Укажите препараты'
+          : st && !checkedTraps.length ? 'Проверьте хотя бы одну станцию'
+            : needSkip ? 'Причина непроверенных станций'
+              : needEarly ? 'Укажите причину раннего закрытия' : '';
+
   async function submit() {
     setBusy(true);
     try {
@@ -414,7 +424,8 @@ export function FinishSheet({ visitId, traps, visit, observations, fromLead, onC
   const wt = useWorkTimer(visit);
   const [early, setEarly] = useState('');
   const needEarly = wt.active && !wt.done && early.trim().length < 3;
-  const missingAssessment = !st && visit.needs_assessment && (!visit.infestation || !visit.preparation || (pestOptions.length > 0 && !visit.pests.length));
+  // v129: быстрый акт — оценку ставит сервер (средняя, подготовлено), не блокируем
+  const missingAssessment = !st && !visit.quick && visit.needs_assessment && (!visit.infestation || !visit.preparation || (pestOptions.length > 0 && !visit.pests.length));
   const photoCount = observations.reduce((n, o) => n + o.photos.length, 0);
   const softWarnings = (st
     ? [!visit.products.length && 'не указана приманка / препарат']
@@ -610,7 +621,7 @@ export function FinishSheet({ visitId, traps, visit, observations, fromLead, onC
         {visit.office_configured && (docs.proces || docs.anexa) && ' Бот отправит выбранное в чат офиса.'}
       </p>
       <Button className="mt-6" loading={busy} disabled={missingAssessment} onClick={submit} icon={<Send size={18} strokeWidth={1.75} />}>
-        {fromLead ? 'Закрыть заявку' : cfg.amo ? 'Завершить и отправить' : 'Завершить выезд'}
+        {blocker || (fromLead ? 'Закрыть заявку' : cfg.amo ? 'Завершить и отправить' : 'Завершить выезд')}
       </Button>
     </Sheet>
   );

@@ -234,7 +234,8 @@ export function extractDeal(text) {
   let t = String(text || '');
   const out = { rooms: null, stage: '', price: null, mult: null, sotki: null };
   const m = t.match(/(^|[\s,;])(?:(\d{1,2})\s+)?([1-9])\s*\/\s*([1-9])\s+(\d{3,6})(?:\s*(?:lei|лей|mdl|л))?(?=[\s,;.(]|$)/i);
-  if (m && Number(m[3]) <= Number(m[4])) {
+  // v129: этап пишут и «3/2» (a > b) — берём как написано, лишь бы оба ≤ 6
+  if (m && (Number(m[3]) <= Number(m[4]) || Number(m[3]) <= 6)) {
     if (m[2] && Number(m[2]) >= 1 && Number(m[2]) <= 20) out.rooms = Number(m[2]);
     out.stage = `${m[3]}/${m[4]}`;
     out.price = Number(m[5]);
@@ -568,12 +569,21 @@ export function parseTask(text, now = new Date(), opts = {}) {
   if (!deal.stage) {
     for (const k of ['company', 'comment']) {
       const m = out[k].match(/(^|[\s,;])(?:(\d{1,2})\s+)?([1-9])\s*\/\s*([1-9])(?=[\s,;.]|$)/);
-      if (m && Number(m[3]) <= Number(m[4]) && Number(m[4]) <= 6) {
+      if (m && Number(m[3]) <= 6 && Number(m[4]) <= 6) {
         deal.stage = `${m[3]}/${m[4]}`;
         if (m[2] && deal.rooms == null && Number(m[2]) >= 1 && Number(m[2]) <= 20) deal.rooms = Number(m[2]);
         out[k] = out[k].replace(m[0], m[1]).replace(/[ \t]{2,}/g, ' ').split('\n').map((l) => l.trim()).filter(Boolean).join('\n').trim();
         break;
       }
+    }
+  }
+  // v129: «Eugen coca 15 1 1/2» — комнаты и этап остались в хвосте адреса после номера дома
+  if (!deal.stage) {
+    const m = out.address.match(/(\d[\w./-]*)\s+(?:(\d{1,2})\s+)?([1-6])\s*\/\s*([1-6])\s*$/);
+    if (m && !/\/\s*$/.test(m[1])) {
+      deal.stage = `${m[3]}/${m[4]}`;
+      if (m[2] && deal.rooms == null && Number(m[2]) >= 1 && Number(m[2]) <= 20) deal.rooms = Number(m[2]);
+      out.address = out.address.slice(0, m.index + m[1].length).trim();
     }
   }
   out.rooms = deal.rooms;

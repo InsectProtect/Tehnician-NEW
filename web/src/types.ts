@@ -174,7 +174,7 @@ export interface PlanTrap { id: string; code: string; number: number; kind: stri
 export interface PlansRes { object?: { id: string; company_name: string; address: string }; plans: ObjectPlan[]; traps: PlanTrap[]; plan?: ObjectPlan }
 
 /** Оплата при завершении: наличные / перечисление / без оплаты (гарантия) / несколько дней. */
-export type Payment = 'cash' | 'transfer' | 'none' | 'multi';
+export type Payment = 'cash' | 'transfer' | 'none' | 'multi' | 'later';
 export type VisitSummary = {
   id: string;
   mult_eff?: number;
