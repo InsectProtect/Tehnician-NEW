@@ -1,8 +1,8 @@
 // Команды бота для офиса (роли admin/manager) в личке: списки из amoCRM, только чтение.
 // /zadachi, /zavtra, /zadachi 12.12, /prosrocheno, /obrabotka, /dogovory, /klient <телефон или имя>, /komandy
 // Ничего в amoCRM не меняет. Номера полей — через переменные окружения (значения по умолчанию — для Garnet Lux).
-import { amoEnabled, amoGet, amoPost } from './amo.js';
-import { sendMessage, escHtml } from './tgbot.js';
+import { amoEnabled, amoGet, amoPost, amoPatch } from './amo.js';
+import { sendMessage, escHtml, deleteMessage } from './tgbot.js';
 
 const TZ = process.env.TZ_DISPLAY || 'Europe/Chisinau';
 const DOMAIN = process.env.AMO_DOMAIN;
@@ -416,13 +416,13 @@ async function pickToday(state) {
     .slice(0, WATCH_MAX);
 }
 
-async function createTasks(picked) {
+async function createTasks(picked, prefix = '') {
   const p = localParts(nowSec());
   const due = p.hh < 15 ? dayStart(p.y, p.m, p.d) + 17 * 3600 : dayStart(p.y, p.m, p.d) + DAY + 12 * 3600;
   const payload = picked.map((c) => ({
     entity_id: c.lead.id, entity_type: 'leads', task_type_id: 1, complete_till: due,
     ...(c.lead.responsible_user_id ? { responsible_user_id: c.lead.responsible_user_id } : {}),
-    text: `${c.reason}. ${c.price ? `≈${lei(c.price)}. ` : ''}Что сказать: «${c.say}» ${CLOSE_RULE}`,
+    text: `${prefix}${c.reason}. ${c.price ? `≈${lei(c.price)}. ` : ''}Что сказать: «${c.say}» ${CLOSE_RULE}`,
   }));
   if (!payload.length) return [];
   const r = await amoPost('/tasks', payload);
@@ -472,6 +472,39 @@ export async function runWatch({ db, getSetting, setSetting, force = false, dry 
   } finally {
     watchRunning = false;
   }
+}
+
+/**
+ * Тест обхода по просьбе владельца: до `limit` задач с пометкой «ТЕСТ», сообщение — только владельцу (toTg).
+ * Отметки обхода (mgr_watch) не меняются: завтрашний настоящий обход этих клиентов не пропустит.
+ */
+export async function watchTest({ getSetting, toTg, limit = 3 }) {
+  const state = (await getSetting('mgr_watch')) || {};
+  const picked = (await pickToday(state)).slice(0, limit);
+  if (!picked.length) return { picked: 0, task_ids: [], message_ids: [] };
+  const task_ids = await createTasks(picked, '🧪 ТЕСТ (удалится). ');
+  const contacts = await contactsByIds(picked.map((c) => firstContact(c.lead)));
+  const html = `🧪 <b>Тест ежедневного обхода</b> — так Ирина будет получать сообщение каждое утро. Тестовые задачи сейчас закроются.\n\n${watchMessage(picked, contacts)}`;
+  const m = await sendMessage(toTg, html.length > 3900 ? html.slice(0, 3890) + '…' : html);
+  return { picked: picked.length, task_ids, message_ids: [m?.message_id].filter(Boolean), leads: picked.map((c) => cleanName(c.lead.name)) };
+}
+
+/** Убрать следы теста: закрыть тестовые задачи (API amoCRM не удаляет задачи) и удалить сообщение. */
+export async function watchTestCleanup({ toTg, task_ids = [], message_ids = [] }) {
+  const ids = task_ids.map(Number).filter(Boolean).slice(0, 20);
+  let closed = 0;
+  if (ids.length) {
+    // закрываем только задачи с пометкой теста
+    const r = await amoGet(`/tasks?${ids.map((id) => `filter[id][]=${id}`).join('&')}`);
+    const mine = (r?._embedded?.tasks || []).filter((t) => String(t.text || '').startsWith('🧪 ТЕСТ'));
+    if (mine.length) {
+      await amoPatch('/tasks', mine.map((t) => ({ id: t.id, is_completed: true, result: { text: 'Тест обхода — удалено' } })));
+      closed = mine.length;
+    }
+  }
+  let deleted = 0;
+  for (const mid of message_ids.slice(0, 5)) { try { await deleteMessage(toTg, mid); deleted++; } catch { /* уже удалено */ } }
+  return { closed, deleted };
 }
 
 export function initMgrWatch(ctx) {

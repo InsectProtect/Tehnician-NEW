@@ -38,7 +38,7 @@ import { looksLikeTask, parseTask, staffKeys, TASK_TEMPLATE, zonedIso } from './
 import { editMessage, answerCallback, deleteMessage } from './tgbot.js';
 import { storageOn, uploadMaxBytes, objectKey, headObject, getObject, deleteObject, objectUrl, presign } from './storage.js';
 import { buildRecommendations, PESTS_BY_PROCEDURE } from './recs.js';
-import { handleMgrCommand, initMgrWatch } from './mgrbot.js';
+import { handleMgrCommand, initMgrWatch, watchTest, watchTestCleanup } from './mgrbot.js';
 import { botEnabled, sendMessage, sendPhotos, discoverChats, escHtml, setWebhook, webhookSecret, chatTitle } from './tgbot.js';
 import { visitReportHtml } from './pages.js';
 import { importClients, searchLocalClients, getLocalClient, createClient } from './clients.js';
@@ -4836,6 +4836,16 @@ route('POST', '/api/admin/bot-message', async ({ user, body }) => {
   }
   await audit(user, 'Сообщение от бота', u.name, text.slice(0, 300));
   return { ok: true, to: u.name, message_id: res?.message_id || null };
+}, { access: 'admin', pin: false });
+
+// Тест ежедневного обхода amoCRM (v124): только главный админ, сообщение — ему же; потом /cleanup.
+route('POST', '/api/admin/mgr-watch/test', async ({ user, body }) => {
+  must(user.isOwner, 403, 'Только главный администратор');
+  return watchTest({ getSetting, toTg: user.id, limit: Math.min(5, Math.max(1, Number(body?.limit) || 3)) });
+}, { access: 'admin', pin: false });
+route('POST', '/api/admin/mgr-watch/test/cleanup', async ({ user, body }) => {
+  must(user.isOwner, 403, 'Только главный администратор');
+  return watchTestCleanup({ toTg: user.id, task_ids: body?.task_ids || [], message_ids: body?.message_ids || [] });
 }, { access: 'admin', pin: false });
 
 // ---------- Telegram webhook ----------
