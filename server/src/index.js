@@ -38,6 +38,7 @@ import { looksLikeTask, parseTask, staffKeys, TASK_TEMPLATE, zonedIso } from './
 import { editMessage, answerCallback, deleteMessage } from './tgbot.js';
 import { storageOn, uploadMaxBytes, objectKey, headObject, getObject, deleteObject, objectUrl, presign } from './storage.js';
 import { buildRecommendations, PESTS_BY_PROCEDURE } from './recs.js';
+import { handleMgrCommand } from './mgrbot.js';
 import { botEnabled, sendMessage, sendPhotos, discoverChats, escHtml, setWebhook, webhookSecret, chatTitle } from './tgbot.js';
 import { visitReportHtml } from './pages.js';
 import { importClients, searchLocalClients, getLocalClient, createClient } from './clients.js';
@@ -5673,6 +5674,10 @@ async function handleUpdate(u) {
     await sendMessage(c.id, `📝 <b>Как написать заявку</b>\nПросто сообщением в теме техника. Можно по шаблону:\n\n<code>${escHtml(TASK_TEMPLATE)}</code>\n\nИли свободно: «SRL Beta, str. Ismail 33, клопы, завтра 11:00».\nОтменить — ответьте на заявку словом «отмена».`, { threadId });
     return;
   }
+
+  // списки из amoCRM для офиса (admin/manager) в личке: /zadachi, /zavtra, /obrabotka, /dogovory, /klient …
+  if (c.type === 'private' && cmd.startsWith('/')
+    && await handleMgrCommand({ chatId: c.id, fromId: m.from?.id, cmd, text, isOffice: isAdminTg, log })) return;
 
   if (cmd === '/start' && c.type === 'private' && /^\/start\s+applogin_/.test(text)) {
     await handleAppLoginStart(c.id, m.from, text.split(/\s+/)[1].slice('applogin_'.length));

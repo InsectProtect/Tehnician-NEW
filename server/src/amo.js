@@ -33,6 +33,12 @@ async function amo(pathname, init = {}) {
   return text ? JSON.parse(text) : null;
 }
 
+/** GET к amoCRM API v4 (только чтение) — для команд менеджера в боте (mgrbot.js). */
+export async function amoGet(pathname) {
+  if (!amoEnabled) throw new Error('amoCRM не подключена');
+  return amo(pathname);
+}
+
 function extractAddresses(company) {
   const out = [];
   for (const f of company.custom_fields_values || []) {

@@ -1,0 +1,337 @@
+// Команды бота для офиса (роли admin/manager) в личке: списки из amoCRM, только чтение.
+// /zadachi, /zavtra, /zadachi 12.12, /prosrocheno, /obrabotka, /dogovory, /klient <телефон или имя>, /komandy
+// Ничего в amoCRM не меняет. Номера полей — через переменные окружения (значения по умолчанию — для Garnet Lux).
+import { amoEnabled, amoGet } from './amo.js';
+import { sendMessage, escHtml } from './tgbot.js';
+
+const TZ = process.env.TZ_DISPLAY || 'Europe/Chisinau';
+const DOMAIN = process.env.AMO_DOMAIN;
+const PIPE = process.env.AMO_SALES_PIPELINE_ID || '9509694'; // воронка продаж (не AMO_PIPELINE_ID заявок техникам)
+const F_PERIOD = Number(process.env.AMO_FIELD_PERIOD || 874417);     // «Периодичность обработки»
+const F_TREAT = Number(process.env.AMO_FIELD_TREAT_DATE || 862565);  // «Дата и время обработки»
+const F_CONTRACT = Number(process.env.AMO_FIELD_CONTRACT || 873671); // «Срок действия договора»
+const F_ADDRESS = Number(process.env.AMO_FIELD_ADDRESS || 862561);   // «Адрес»
+const WON = 142;
+const LOST = 143;
+const DAY = 86400;
+
+export const MGR_COMMANDS = ['/komandy', '/zadachi', '/zavtra', '/prosrocheno', '/obrabotka', '/dogovory', '/klient'];
+
+const HELP = [
+  '📋 <b>Списки из amoCRM</b> (только просмотр)',
+  '/zadachi — задачи на сегодня',
+  '/zavtra — задачи на завтра',
+  '/zadachi 12.12 — задачи на дату',
+  '/prosrocheno — просроченные задачи',
+  '/obrabotka — кому пора повторная обработка',
+  '/dogovory — договоры: кончаются или истекли (±30 дней)',
+  '/klient 069123456 — карточка клиента (можно имя или название)',
+  '',
+  '📌 «Не дозвонился» — не результат: закрываем задачу только с ответом «записан на дату», «продлён» или «отказ, потому что…».',
+].join('\n');
+
+// ---------- время по Кишинёву ----------
+function tzOffsetSec(at) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: TZ, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    .formatToParts(new Date(at * 1000)).map((x) => [x.type, x.value]));
+  const local = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) / 1000;
+  return local - at;
+}
+function localParts(at) {
+  const d = new Date((at + tzOffsetSec(at)) * 1000);
+  return { y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate(), hh: d.getUTCHours(), mm: d.getUTCMinutes() };
+}
+/** Начало суток (по Кишинёву) для даты y-m-d, unix. */
+function dayStart(y, m, d) {
+  const guess = Date.UTC(y, m - 1, d) / 1000;
+  return guess - tzOffsetSec(guess);
+}
+const nowSec = () => Math.floor(Date.now() / 1000);
+function todayStart() { const p = localParts(nowSec()); return dayStart(p.y, p.m, p.d); }
+const pad = (n) => String(n).padStart(2, '0');
+const fmtDate = (at) => { const p = localParts(at); return `${pad(p.d)}.${pad(p.m)}`; };
+const fmtTime = (at) => { const p = localParts(at); return `${pad(p.hh)}:${pad(p.mm)}`; };
+const WD = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб'];
+const fmtDay = (at) => { const p = localParts(at + 12 * 3600); return `${WD[new Date(Date.UTC(p.y, p.m - 1, p.d)).getUTCDay()]} ${pad(p.d)}.${pad(p.m)}`; };
+const plural = (n, a, b, c) => { const m10 = n % 10, m100 = n % 100; return m10 === 1 && m100 !== 11 ? a : m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14) ? b : c; };
+const lei = (v) => `${Math.round(Number(v) || 0).toLocaleString('ru-RU').replace(/ /g, ' ')} лей`;
+
+// ---------- amoCRM ----------
+async function all(path, key, maxPages = 60) {
+  const out = [];
+  for (let page = 1; page <= maxPages; page++) {
+    const sep = path.includes('?') ? '&' : '?';
+    const r = await amoGet(`${path}${sep}limit=250&page=${page}`);
+    const items = r?._embedded?.[key] || [];
+    out.push(...items);
+    if (!r?._links?.next || items.length < 250) break;
+  }
+  return out;
+}
+const fieldVal = (e, id) => (e.custom_fields_values || []).find((f) => f.field_id === id)?.values?.[0]?.value;
+const phonesOf = (c) => (c?.custom_fields_values || []).filter((f) => f.field_code === 'PHONE').flatMap((f) => f.values.map((v) => String(v.value)));
+const last8 = (p) => String(p || '').replace(/\D/g, '').slice(-8);
+const leadLink = (id) => (DOMAIN ? `https://${DOMAIN}/leads/detail/${id}` : '');
+const cleanName = (n) => String(n || '').replace(/^Автосделка:\s*/i, '').trim() || 'Без названия';
+
+async function contactsByIds(ids) {
+  const out = new Map();
+  const list = [...new Set(ids.filter(Boolean))];
+  for (let i = 0; i < list.length; i += 200) {
+    const chunk = list.slice(i, i + 200);
+    const r = await amoGet(`/contacts?limit=250&${chunk.map((id) => `filter[id][]=${id}`).join('&')}`);
+    for (const c of r?._embedded?.contacts || []) out.set(c.id, c);
+  }
+  return out;
+}
+async function leadsByIds(ids) {
+  const out = new Map();
+  const list = [...new Set(ids.filter(Boolean))];
+  for (let i = 0; i < list.length; i += 200) {
+    const chunk = list.slice(i, i + 200);
+    const r = await amoGet(`/leads?with=contacts&limit=250&${chunk.map((id) => `filter[id][]=${id}`).join('&')}`);
+    for (const l of r?._embedded?.leads || []) out.set(l.id, l);
+  }
+  return out;
+}
+const firstContact = (l) => l?._embedded?.contacts?.find((c) => c.is_main)?.id || l?._embedded?.contacts?.[0]?.id;
+
+// кэш тяжёлой выгрузки сделок воронки (15 минут)
+let leadsCache = { at: 0, data: null };
+async function pipelineLeads() {
+  if (leadsCache.data && Date.now() - leadsCache.at < 15 * 60 * 1000) return leadsCache.data;
+  const data = await all(`/leads?with=contacts&filter[pipeline_id]=${PIPE}`, 'leads', 80);
+  leadsCache = { at: Date.now(), data };
+  return data;
+}
+let statusCache = null;
+async function statusNames() {
+  if (statusCache) return statusCache;
+  const r = await amoGet(`/leads/pipelines/${PIPE}`).catch(() => null);
+  statusCache = new Map((r?._embedded?.statuses || []).map((s) => [s.id, s.name]));
+  return statusCache;
+}
+
+/** Периодичность из поля amoCRM: «1 раз в 3 месяца» → {months:3}, «1 раз в 7 дней» → {days:7}; «Не обрабатывать повторно» → null. */
+function periodOf(v) {
+  const s = String(v || '').toLowerCase();
+  if (!s || /не обрабат/.test(s)) return null;
+  const m = s.match(/в\s*(\d+)\s*(мес|дн|ден|нед|год|лет)/);
+  if (m) {
+    const n = Number(m[1]);
+    if (/^мес/.test(m[2])) return { months: n, label: `${n} мес.` };
+    if (/^нед/.test(m[2])) return { days: n * 7, label: `${n} нед.` };
+    if (/^(год|лет)/.test(m[2])) return { months: n * 12, label: `${n * 12} мес.` };
+    return { days: n, label: `${n} дн.` };
+  }
+  if (/ежемес|раз в месяц/.test(s)) return { months: 1, label: '1 мес.' };
+  if (/квартал/.test(s)) return { months: 3, label: '3 мес.' };
+  if (/полгода|пол года|полугод/.test(s)) return { months: 6, label: '6 мес.' };
+  if (/раз в год|ежегод/.test(s)) return { months: 12, label: '12 мес.' };
+  return null;
+}
+const nextAfter = (at, p) => (p.months ? addMonths(at, p.months) : at + p.days * DAY);
+const addMonths = (at, n) => { const d = new Date(at * 1000); d.setUTCMonth(d.getUTCMonth() + n); return Math.floor(d / 1000); };
+
+// ---------- ответы ----------
+async function tasksText(from, to, title) {
+  const tasks = (await all(`/tasks?filter[is_completed]=0&filter[complete_till][from]=${from}&filter[complete_till][to]=${to}`, 'tasks', 10))
+    .sort((a, b) => a.complete_till - b.complete_till);
+  if (!tasks.length) return `✅ ${title}: открытых задач нет.`;
+  const leads = await leadsByIds(tasks.filter((t) => t.entity_type === 'leads').map((t) => t.entity_id));
+  const contacts = await contactsByIds([...leads.values()].map(firstContact));
+  let sum = 0;
+  const lines = tasks.map((t, i) => {
+    const l = leads.get(t.entity_id);
+    const c = contacts.get(firstContact(l));
+    const ph = phonesOf(c)[0] || 'нет номера';
+    if (l?.price) sum += Number(l.price);
+    const note = String(t.text || '').split(/⚠️/)[0].replace(/\s+/g, ' ').trim().slice(0, 140);
+    return `${i + 1}. <b>${fmtTime(t.complete_till)}</b> ${escHtml(cleanName(l?.name))} — ${escHtml(ph)}${l?.price ? ` — ~${escHtml(lei(l.price))}` : ''}${note ? `\n   <i>${escHtml(note)}</i>` : ''}`;
+  });
+  return [`📋 <b>${escHtml(title)}</b> · ${tasks.length} ${plural(tasks.length, 'задача', 'задачи', 'задач')}${sum ? ` · ~${escHtml(lei(sum))}` : ''}`, '', ...lines].join('\n');
+}
+
+async function overdueText() {
+  const to = nowSec() - 60;
+  const tasks = (await all(`/tasks?filter[is_completed]=0&filter[complete_till][to]=${to}`, 'tasks', 10)).sort((a, b) => b.complete_till - a.complete_till);
+  if (!tasks.length) return '✅ Просроченных задач нет. Отлично!';
+  const top = tasks.slice(0, 30);
+  const leads = await leadsByIds(top.filter((t) => t.entity_type === 'leads').map((t) => t.entity_id));
+  const contacts = await contactsByIds([...leads.values()].map(firstContact));
+  const lines = top.map((t, i) => {
+    const l = leads.get(t.entity_id);
+    const ph = phonesOf(contacts.get(firstContact(l)))[0] || 'нет номера';
+    const days = Math.max(1, Math.floor((nowSec() - t.complete_till) / DAY));
+    return `${i + 1}. ${escHtml(cleanName(l?.name))} — ${escHtml(ph)} — просрочено ${days} дн. (срок ${fmtDate(t.complete_till)})`;
+  });
+  return [`⏰ <b>Просроченные задачи</b> · ${tasks.length}${tasks.length > 30 ? ' (показаны 30 последних)' : ''}`, '', ...lines,
+    '', 'Разберите сначала их: позвонить и закрыть с конкретным ответом.'].join('\n');
+}
+
+async function repeatText() {
+  const leads = await pipelineLeads();
+  const t0 = todayStart();
+  const byClient = new Map();
+  for (const l of leads) {
+    const key = firstContact(l) || `n:${cleanName(l.name).toLowerCase()}`;
+    const g = byClient.get(key) || { won: [], open: false, lostAfter: 0 };
+    if (l.status_id === WON) g.won.push(l);
+    else if (l.status_id === LOST) g.lostAfter = Math.max(g.lostAfter, l.closed_at || l.updated_at || 0);
+    else g.open = true;
+    byClient.set(key, g);
+  }
+  const due = [];
+  for (const [key, g] of byClient) {
+    if (g.open || !g.won.length) continue;
+    let last = 0; let best = null; let per = null; let perAt = -1;
+    for (const l of g.won) {
+      const d = Number(fieldVal(l, F_TREAT)) || l.closed_at || 0;
+      if (d > last) { last = d; best = l; }
+      const raw = fieldVal(l, F_PERIOD);
+      if (raw && d >= perAt) { per = periodOf(raw); perAt = d; } // периодичность — из самой свежей сделки, где она указана
+    }
+    if (!per?.months || !best) continue; // «раз в 7 дней» — это второй этап, не плановая повторная обработка
+    if (g.lostAfter > last) continue; // после последней обработки был отказ
+    const next = nextAfter(last, per);
+    const overdue = Math.floor((t0 - next) / DAY);
+    if (overdue < -7 || overdue > 120) continue;
+    due.push({ key, lead: best, next, overdue, per, price: Number(best.price) || 0 });
+  }
+  if (!due.length) return '✅ Сейчас нет клиентов, которым пора повторная обработка.';
+  due.sort((a, b) => b.price - a.price);
+  const top = due.slice(0, 30);
+  const contacts = await contactsByIds(top.map((d) => firstContact(d.lead)));
+  const sum = due.reduce((s, d) => s + d.price, 0);
+  const lines = top.map((d, i) => {
+    const ph = phonesOf(contacts.get(firstContact(d.lead)))[0] || 'нет номера';
+    const when = d.overdue > 0 ? `просрочено ${d.overdue} дн.` : d.overdue === 0 ? 'срок сегодня' : `срок ${fmtDate(d.next)}`;
+    return `${i + 1}. ${escHtml(cleanName(d.lead.name))} — ${escHtml(ph)} — ~${escHtml(lei(d.price))} — ${when} (раз в ${d.per.label})`;
+  });
+  return [`🔁 <b>Кому пора повторная обработка</b> · ${due.length} ${plural(due.length, 'клиент', 'клиента', 'клиентов')} · ~${escHtml(lei(sum))}`,
+    'Сначала крупные. Без открытых сделок и без отказа после последней обработки.', '', ...lines,
+    ...(due.length > 30 ? ['', `…и ещё ${due.length - 30} — спросите /obrabotka позже, когда разберёте эти.`] : [])].join('\n');
+}
+
+async function contractsText() {
+  const leads = await pipelineLeads();
+  const t0 = todayStart();
+  const byClient = new Map();
+  for (const l of leads) {
+    const d = Number(fieldVal(l, F_CONTRACT));
+    if (!d) continue;
+    const key = firstContact(l) || `n:${cleanName(l.name).toLowerCase()}`;
+    const cur = byClient.get(key);
+    if (!cur || d > cur.d) byClient.set(key, { d, lead: l });
+  }
+  const list = [...byClient.values()].filter((x) => x.d >= t0 - 30 * DAY && x.d <= t0 + 30 * DAY).sort((a, b) => a.d - b.d);
+  if (!list.length) return '✅ Нет договоров, которые кончаются или истекли за последние 30 дней.';
+  const contacts = await contactsByIds(list.map((x) => firstContact(x.lead)));
+  const row = (x, i) => {
+    const ph = phonesOf(contacts.get(firstContact(x.lead)))[0] || 'нет номера';
+    return `${i + 1}. ${escHtml(cleanName(x.lead.name))} — ${escHtml(ph)} — до ${fmtDate(x.d)}${x.lead.price ? ` — ~${escHtml(lei(x.lead.price))}` : ''}`;
+  };
+  const gone = list.filter((x) => x.d < t0);
+  const soon = list.filter((x) => x.d >= t0);
+  return ['📄 <b>Договоры</b>',
+    ...(gone.length ? ['', `❗️ <b>Истекли</b> (${gone.length}) — продлить срочно:`, ...gone.map(row)] : []),
+    ...(soon.length ? ['', `⏳ <b>Кончаются в ближайшие 30 дней</b> (${soon.length}):`, ...soon.map(row)] : []),
+    '', 'Фраза: «Ваш договор заканчивается — продлеваем на год на тех же условиях? Сразу запишу на обработку».'].join('\n');
+}
+
+async function clientText(q) {
+  const query = String(q || '').trim();
+  if (query.length < 3) return 'Напишите так: /klient 069123456 или /klient название фирмы';
+  const digits = query.replace(/\D/g, '');
+  const r = await amoGet(`/contacts?with=leads&limit=10&query=${encodeURIComponent(digits.length >= 6 ? digits.slice(-8) : query)}`);
+  const cs = r?._embedded?.contacts || [];
+  if (!cs.length) return `Ничего не нашёл по «${escHtml(query)}».`;
+  const names = await statusNames();
+  const out = [];
+  for (const c of cs.slice(0, 3)) {
+    const ids = (c._embedded?.leads || []).map((l) => l.id);
+    const leads = [...(await leadsByIds(ids)).values()].sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+    const addr = leads.map((l) => fieldVal(l, F_ADDRESS)).find(Boolean);
+    const won = leads.filter((l) => l.status_id === WON);
+    const lastTreat = won.map((l) => Number(fieldVal(l, F_TREAT)) || l.closed_at || 0).sort((a, b) => b - a)[0];
+    const period = won.map((l) => periodOf(fieldVal(l, F_PERIOD))).find(Boolean);
+    const contract = leads.map((l) => Number(fieldVal(l, F_CONTRACT)) || 0).sort((a, b) => b - a)[0];
+    out.push([
+      `👤 <b>${escHtml(c.name || 'Без имени')}</b>`,
+      `📞 ${escHtml(phonesOf(c).join(', ') || 'нет номера')}`,
+      addr ? `📍 ${escHtml(addr)}` : '',
+      lastTreat ? `Последняя обработка: ${fmtDate(lastTreat)}${period ? ` · раз в ${period.label} → следующая ${fmtDate(nextAfter(lastTreat, period))}` : ''}` : 'Успешных обработок нет',
+      contract ? `Договор до ${fmtDate(contract)}${contract < nowSec() ? ' — истёк' : ''}` : '',
+      `Сделок: ${leads.length}, успешных: ${won.length}, сумма успешных ~${escHtml(lei(won.reduce((s, l) => s + (Number(l.price) || 0), 0)))}`,
+      ...leads.slice(0, 4).map((l) => `• ${fmtDate(l.created_at)} ${escHtml(cleanName(l.name))} — ${escHtml(names.get(l.status_id) || (l.status_id === WON ? 'Успешно' : l.status_id === LOST ? 'Отказ' : 'в работе'))}${l.price ? ` — ${escHtml(lei(l.price))}` : ''}${leadLink(l.id) ? ` — <a href="${leadLink(l.id)}">amoCRM</a>` : ''}`),
+    ].filter(Boolean).join('\n'));
+  }
+  return out.join('\n\n');
+}
+
+function parseDateArg(arg) {
+  const m = String(arg || '').match(/(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?/);
+  if (!m) return null;
+  const now = localParts(nowSec());
+  let y = m[3] ? Number(m[3]) : now.y;
+  if (y < 100) y += 2000;
+  return dayStart(y, Number(m[2]), Number(m[1]));
+}
+
+async function sendLong(chatId, html) {
+  const lines = html.split('\n');
+  let buf = '';
+  for (const line of lines) {
+    if ((buf + '\n' + line).length > 3800) { await sendMessage(chatId, buf); buf = line; } else buf = buf ? `${buf}\n${line}` : line;
+  }
+  if (buf) await sendMessage(chatId, buf);
+}
+
+/**
+ * Обрабатывает команду офиса в личке. Возвращает true, если команда наша.
+ * isOffice(tgId) — проверка роли admin/manager (передаёт index.js).
+ */
+export async function handleMgrCommand({ chatId, fromId, cmd, text, isOffice, log }) {
+  if (!MGR_COMMANDS.includes(cmd) && cmd !== '/menu') return false;
+  if (!(await isOffice(fromId))) {
+    await sendMessage(chatId, '⛔️ Эти списки доступны только офису (администратор или менеджер в приложении).');
+    return true;
+  }
+  if (!amoEnabled) { await sendMessage(chatId, '⚠️ amoCRM не подключена на сервере.'); return true; }
+  const arg = text.split(/\s+/).slice(1).join(' ');
+  // ответ собирается в фоне: webhook Telegram не ждёт выгрузку из amoCRM (иначе повтор апдейта по таймауту)
+  runMgr({ chatId, cmd, arg, log }).catch((e) => console.error('mgrbot', e));
+  return true;
+}
+
+async function runMgr({ chatId, cmd, arg, log }) {
+  try {
+    let html;
+    if (cmd === '/komandy' || cmd === '/menu') html = HELP;
+    else if (cmd === '/zadachi' && arg) {
+      const d = parseDateArg(arg);
+      html = d ? await tasksText(d, d + DAY - 1, `Задачи на ${fmtDay(d)}`) : 'Дата не понятна. Пример: /zadachi 12.12';
+    } else if (cmd === '/zadachi') { const d = todayStart(); html = await tasksText(d, d + DAY - 1, `Задачи на сегодня, ${fmtDay(d)}`); }
+    else if (cmd === '/zavtra') { const d = todayStart() + DAY + 3600; const s = dayStart(localParts(d).y, localParts(d).m, localParts(d).d); html = await tasksText(s, s + DAY - 1, `Задачи на завтра, ${fmtDay(s)}`); }
+    else if (cmd === '/prosrocheno') html = await overdueText();
+    else if (cmd === '/obrabotka') { await sendMessage(chatId, '⏳ Собираю список, это до минуты…'); html = await repeatText(); }
+    else if (cmd === '/dogovory') { await sendMessage(chatId, '⏳ Проверяю договоры…'); html = await contractsText(); }
+    else if (cmd === '/klient') html = await clientText(arg);
+    await sendLong(chatId, html);
+    log?.(`команда ${cmd}`);
+  } catch (e) {
+    console.error('mgrbot', cmd, e);
+    await sendMessage(chatId, '⚠️ Не получилось получить данные из amoCRM. Попробуйте ещё раз через минуту.').catch(() => {});
+    log?.(`команда ${cmd} — ошибка`);
+  }
+}
+
+export const MGR_MENU = [
+  { command: 'zadachi', description: 'Задачи на сегодня' },
+  { command: 'zavtra', description: 'Задачи на завтра' },
+  { command: 'prosrocheno', description: 'Просроченные задачи' },
+  { command: 'obrabotka', description: 'Кому пора повторная обработка' },
+  { command: 'dogovory', description: 'Договоры: кончаются и истекли' },
+  { command: 'klient', description: 'Карточка клиента: /klient телефон' },
+  { command: 'komandy', description: 'Все команды' },
+];
