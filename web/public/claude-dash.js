@@ -4,7 +4,7 @@
 //          rows: [{ client, result, kind: 'ok'|'no'|'na'|'open'|'other', sum }] }
 export function renderDash(d) {
   const W = 1080, rowH = 64, rows = (d.rows || []).slice(0, 14);
-  const H = 520 + rows.length * rowH + 90;
+  const H = 530 + rows.length * rowH + 90;
   const c = document.createElement('canvas'); c.width = W; c.height = H;
   const x = c.getContext('2d');
   const G = '#8e1b2e', INK = '#141012', MUT = '#6b5d61', LINE = '#ecdde0', PALE = '#fbe3e7';
@@ -39,10 +39,10 @@ export function renderDash(d) {
   x.fillStyle = INK; x.font = F('600', 28);
   x.fillText(`Записано / продлено на ~${lei(d.successSum)}`, 48, 440);
   x.fillStyle = MUT; x.font = F('400', 22);
-  x.fillText('Успешно — записан на дату или продлён договор. «Не дозвонились» — задача переносится, это не результат.', 48, 476);
+  x.fillText('Успешно — записан на дату или продлён договор.', 48, 470); x.fillText('«Не дозвонились» — не результат: задача переносится.', 48, 498);
 
   // строки
-  let y = 520;
+  let y = 530;
   rows.forEach((r) => {
     x.strokeStyle = LINE; x.lineWidth = 2; x.beginPath(); x.moveTo(48, y); x.lineTo(W - 48, y); x.stroke();
     const col = COL[r.kind] || COL.other;
