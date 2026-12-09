@@ -4806,6 +4806,38 @@ route('POST', '/api/labels', async ({ body, user }) => {
   return shapeBatch(b);
 });
 
+// ---------- Сообщения сотрудникам от имени бота (v122) ----------
+// Владелец (и Claude по его поручению, из веб-версии с токеном приложения) пишет админам/менеджерам через бота:
+// планы дня, итоги, недельные отчёты. Только активным admin/manager, текст без HTML, не больше 30 сообщений в час.
+const botMsgLog = [];
+route('GET', '/api/admin/bot-recipients', async ({ user }) => {
+  must(user.isOwner, 403, 'Только главный администратор');
+  const rows = await db.query("SELECT tg_id, name, role, bot_blocked_at FROM users WHERE status = 'active' AND role IN ('admin', 'manager') ORDER BY name");
+  return { items: rows.map((r) => ({ tg_id: r.tg_id, name: r.name, role: r.role, bot_ok: !r.bot_blocked_at })) };
+}, { access: 'admin', pin: false });
+
+route('POST', '/api/admin/bot-message', async ({ user, body }) => {
+  must(user.isOwner, 403, 'Только главный администратор');
+  const to = String(body?.to || '').trim();
+  const text = String(body?.text || '').trim();
+  must(to && text, 400, 'Нужны to (tg_id) и text');
+  must(text.length <= 3800, 400, 'Слишком длинный текст (больше 3800 символов) — разбейте на части');
+  const [u] = await db.query("SELECT tg_id, name, role FROM users WHERE tg_id = $1 AND status = 'active' AND role IN ('admin', 'manager')", [to]);
+  must(u, 404, 'Получатель — только активный администратор или менеджер приложения');
+  const hour = Date.now() - 3600e3;
+  while (botMsgLog.length && botMsgLog[0] < hour) botMsgLog.shift();
+  must(botMsgLog.length < 30, 429, 'Не больше 30 сообщений в час');
+  botMsgLog.push(Date.now());
+  let res;
+  try {
+    res = await sendMessage(u.tg_id, escHtml(text));
+  } catch (e) {
+    throw new HttpError(502, `Telegram не доставил сообщение: ${e.message}. Получатель должен нажать «Start» у бота.`);
+  }
+  await audit(user, 'Сообщение от бота', u.name, text.slice(0, 300));
+  return { ok: true, to: u.name, message_id: res?.message_id || null };
+}, { access: 'admin', pin: false });
+
 // ---------- Telegram webhook ----------
 // Команды: /office — в группе (или теме) подключает её как чат офиса; /start — в личке кнопка приложения.
 
