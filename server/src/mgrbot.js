@@ -1,11 +1,35 @@
 // Команды бота для офиса (роли admin/manager) в личке: списки из amoCRM, только чтение.
 // /zadachi, /zavtra, /zadachi 12.12, /prosrocheno, /obrabotka, /dogovory, /klient <телефон или имя>, /komandy
 // Ничего в amoCRM не меняет. Номера полей — через переменные окружения (значения по умолчанию — для Garnet Lux).
-import { amoEnabled, amoGet, amoPost, amoPatch } from './amo.js';
+// Доступ к amoCRM: переменные AMO_DOMAIN/AMO_TOKEN, а если их нет — настройки CRM в приложении (setting crm_cfg).
+let getSettingRef = null;
+async function amoCreds() {
+  if (process.env.AMO_DOMAIN && process.env.AMO_TOKEN) return { domain: process.env.AMO_DOMAIN, token: process.env.AMO_TOKEN };
+  const c = getSettingRef ? ((await getSettingRef('crm_cfg').catch(() => null)) || {}) : {};
+  const domain = String(c.amocrm?.domain || '').trim().replace(/^https?:\/\//, '').replace(/\/+$/, '');
+  const token = String(c.amocrm?.access_token || '').trim();
+  return domain && token ? { domain, token } : null;
+}
+async function amoCall(method, pathname, payload) {
+  const cr = await amoCreds();
+  if (!cr) throw new Error('amoCRM не подключена');
+  const res = await fetch(`https://${cr.domain}/api/v4${pathname}`, {
+    method, headers: { Authorization: `Bearer ${cr.token}`, 'Content-Type': 'application/json' },
+    ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}),
+  });
+  if (res.status === 204) return null;
+  const text = await res.text();
+  if (!res.ok) throw new Error(`amoCRM ${res.status}: ${text.slice(0, 300)}`);
+  return text ? JSON.parse(text) : null;
+}
+const amoGet = (p) => amoCall('GET', p);
+const amoPost = (p, b) => amoCall('POST', p, b);
+const amoPatch = (p, b) => amoCall('PATCH', p, b);
+const amoReady = async () => Boolean(await amoCreds());
+let crmDomain = '';
 import { sendMessage, escHtml, deleteMessage } from './tgbot.js';
 
 const TZ = process.env.TZ_DISPLAY || 'Europe/Chisinau';
-const DOMAIN = process.env.AMO_DOMAIN;
 const PIPE = process.env.AMO_SALES_PIPELINE_ID || '9509694'; // воронка продаж (не AMO_PIPELINE_ID заявок техникам)
 const F_PERIOD = Number(process.env.AMO_FIELD_PERIOD || 874417);     // «Периодичность обработки»
 const F_TREAT = Number(process.env.AMO_FIELD_TREAT_DATE || 862565);  // «Дата и время обработки»
@@ -72,7 +96,7 @@ async function all(path, key, maxPages = 60) {
 const fieldVal = (e, id) => (e.custom_fields_values || []).find((f) => f.field_id === id)?.values?.[0]?.value;
 const phonesOf = (c) => (c?.custom_fields_values || []).filter((f) => f.field_code === 'PHONE').flatMap((f) => f.values.map((v) => String(v.value)));
 const last8 = (p) => String(p || '').replace(/\D/g, '').slice(-8);
-const leadLink = (id) => (DOMAIN ? `https://${DOMAIN}/leads/detail/${id}` : '');
+const leadLink = (id) => (crmDomain ? `https://${crmDomain}/leads/detail/${id}` : '');
 const cleanName = (n) => String(n || '').replace(/^Автосделка:\s*/i, '').trim() || 'Без названия';
 
 async function contactsByIds(ids) {
@@ -303,7 +327,9 @@ export async function handleMgrCommand({ chatId, fromId, cmd, text, isOffice, lo
     await sendMessage(chatId, '⛔️ Эти списки доступны только офису (администратор или менеджер в приложении).');
     return true;
   }
-  if (!amoEnabled) { await sendMessage(chatId, '⚠️ amoCRM не подключена на сервере.'); return true; }
+  const cr = await amoCreds();
+  if (!cr) { await sendMessage(chatId, '⚠️ amoCRM не подключена: подключите её в приложении (Админка → Интеграции → CRM).'); return true; }
+  crmDomain = cr.domain;
   const arg = text.split(/\s+/).slice(1).join(' ');
   // ответ собирается в фоне: webhook Telegram не ждёт выгрузку из amoCRM (иначе повтор апдейта по таймауту)
   runMgr({ chatId, cmd, arg, log }).catch((e) => console.error('mgrbot', e));
@@ -445,7 +471,7 @@ function watchMessage(picked, contacts, when = 'на сегодня') {
 let watchRunning = false;
 /** Один обход. force — без проверки часа/дня (команда /obhod от владельца или админа). */
 export async function runWatch({ db, getSetting, setSetting, force = false, dry = false } = {}) {
-  if (!amoEnabled || watchRunning) return { skipped: true };
+  if (watchRunning || !(await amoReady())) return { skipped: true };
   const p = localParts(nowSec());
   const today = `${p.y}-${pad(p.m)}-${pad(p.d)}`;
   const state = (await getSetting('mgr_watch')) || {};
@@ -479,6 +505,9 @@ export async function runWatch({ db, getSetting, setSetting, force = false, dry 
  * Отметки обхода (mgr_watch) не меняются: завтрашний настоящий обход этих клиентов не пропустит.
  */
 export async function watchTest({ getSetting, toTg, limit = 3 }) {
+  const cr = await amoCreds();
+  if (!cr) throw new Error('amoCRM не подключена');
+  crmDomain = cr.domain;
   const state = (await getSetting('mgr_watch')) || {};
   const picked = (await pickToday(state)).slice(0, limit);
   if (!picked.length) return { picked: 0, task_ids: [], message_ids: [] };
@@ -508,6 +537,7 @@ export async function watchTestCleanup({ toTg, task_ids = [], message_ids = [] }
 }
 
 export function initMgrWatch(ctx) {
+  getSettingRef = ctx.getSetting;
   setInterval(() => { runWatch(ctx).catch((e) => console.error('mgr watch:', e.message)); }, 5 * 60000).unref?.();
   return {
     /** /obhod — показать, кого обход выберет сейчас (без задач и рассылки). */
