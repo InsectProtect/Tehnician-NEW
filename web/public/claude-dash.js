@@ -64,14 +64,14 @@ export function renderDash(d) {
   // шапка
   x.fillStyle = G; x.fillRect(0, 0, W, 222);
   x.fillStyle = '#fff'; x.font = F('600', 30); x.fillText(fit(d.subtitle, W - 300, F('600', 30)), 48, 62);
-  x.font = F('800', 50); x.fillText(fit(d.title, W - 300, F('800', 50)), 48, 132);
+  x.font = F('800', 44); x.fillText(fit(d.title, W - 290, F('800', 44)), 48, 130);
   const total = Math.max(1, d.total || 0), closed = (d.total || 0) - (d.open || 0);
   x.fillStyle = 'rgba(255,255,255,.25)'; x.fillRect(48, 166, W - 300, 16);
   x.fillStyle = '#fff'; x.fillRect(48, 166, (W - 300) * closed / total, 16);
   // настроение: успешно хотя бы половина закрытых и «не дозвонились» не больше одной задачи
   const happy = d.mood ? d.mood === 'happy' : ((d.success || 0) >= Math.max(1, closed / 2) && (d.noanswer || 0) <= 1);
-  x.fillStyle = 'rgba(255,255,255,.14)'; x.beginPath(); x.arc(W - 130, 112, 96, 0, Math.PI * 2); x.fill();
-  drawRoach(x, W - 130, 124, 0.95, happy);
+  x.fillStyle = 'rgba(255,255,255,.14)'; x.beginPath(); x.arc(W - 130, 108, 88, 0, Math.PI * 2); x.fill();
+  drawRoach(x, W - 130, 116, 0.62, happy);
   x.fillStyle = '#fff'; x.font = F('700', 22); const mood = happy ? 'Отличный день!' : 'Можно лучше…'; x.fillText(mood, W - 130 - x.measureText(mood).width / 2, 204);
 
   // плитки
