@@ -2,6 +2,53 @@
 // Используют расписания Claude: const { renderDash } = await import('/claude-dash.js'); const png = renderDash(data);
 // data = { title, subtitle, total, success, successSum, refused, noanswer, other, open,
 //          rows: [{ client, result, kind: 'ok'|'no'|'na'|'open'|'other', sum }] }
+
+// Талисман — мультяшный таракан: весёлый, если день удачный, грустный — если нет.
+function drawRoach(x, cx, cy, sc, happy) {
+  x.save(); x.translate(cx, cy); x.scale(sc, sc);
+  const BODY = '#7a4a24', DARK = '#4e2d14', LIGHT = '#a86a3a';
+  x.lineCap = 'round'; x.lineJoin = 'round';
+  // лапки
+  x.strokeStyle = DARK; x.lineWidth = 7;
+  [[-30, -10], [-34, 25], [-28, 58]].forEach(([lx, ly], i) => {
+    const k = happy ? -1 : 1;
+    x.beginPath(); x.moveTo(lx + 10, ly); x.lineTo(lx - 30, ly - 12 + i * 6); x.lineTo(lx - 46, ly + 12 * k + i * 8); x.stroke();
+    x.beginPath(); x.moveTo(-lx - 10, ly); x.lineTo(-lx + 30, ly - 12 + i * 6); x.lineTo(-lx + 46, ly + 12 * k + i * 8); x.stroke();
+  });
+  // тело
+  x.fillStyle = BODY; x.beginPath(); x.ellipse(0, 30, 44, 62, 0, 0, Math.PI * 2); x.fill();
+  x.strokeStyle = DARK; x.lineWidth = 4; x.beginPath(); x.moveTo(0, -20); x.lineTo(0, 88); x.stroke();
+  x.fillStyle = LIGHT; x.beginPath(); x.ellipse(-18, 18, 10, 26, -0.25, 0, Math.PI * 2); x.fill();
+  // голова
+  x.fillStyle = BODY; x.beginPath(); x.ellipse(0, -42, 40, 34, 0, 0, Math.PI * 2); x.fill();
+  // усы
+  x.strokeStyle = DARK; x.lineWidth = 4;
+  const up = happy ? 1 : -1;
+  x.beginPath(); x.moveTo(-14, -70); x.quadraticCurveTo(-40, -120 + (happy ? 0 : 40), -70, -110 + (happy ? 0 : 70) ); x.stroke();
+  x.beginPath(); x.moveTo(14, -70); x.quadraticCurveTo(40, -120 + (happy ? 0 : 40), 70, -110 + (happy ? 0 : 70)); x.stroke();
+  // глаза
+  [[-15, -48], [15, -48]].forEach(([ex, ey]) => {
+    x.fillStyle = '#fff'; x.beginPath(); x.ellipse(ex, ey, 12, 14, 0, 0, Math.PI * 2); x.fill();
+    x.fillStyle = '#141012'; x.beginPath(); x.arc(ex + (happy ? 2 : 0), ey + (happy ? -1 : 4), 6, 0, Math.PI * 2); x.fill();
+    x.fillStyle = '#fff'; x.beginPath(); x.arc(ex + 4, ey - 3, 2, 0, Math.PI * 2); x.fill();
+  });
+  // брови у грустного
+  if (!happy) {
+    x.strokeStyle = DARK; x.lineWidth = 4;
+    x.beginPath(); x.moveTo(-27, -66); x.lineTo(-7, -60); x.stroke();
+    x.beginPath(); x.moveTo(27, -66); x.lineTo(7, -60); x.stroke();
+  }
+  // рот
+  x.strokeStyle = '#141012'; x.lineWidth = 4;
+  x.beginPath();
+  if (happy) { x.arc(0, -30, 13, 0.15 * Math.PI, 0.85 * Math.PI); }
+  else { x.arc(0, -14, 11, 1.15 * Math.PI, 1.85 * Math.PI); }
+  x.stroke();
+  if (happy) { x.fillStyle = '#e86a7a'; x.beginPath(); x.ellipse(-26, -34, 6, 4, 0, 0, Math.PI * 2); x.ellipse(26, -34, 6, 4, 0, 0, Math.PI * 2); x.fill(); }
+  else { x.fillStyle = '#5aa9e6'; x.beginPath(); x.moveTo(-18, -34); x.quadraticCurveTo(-24, -22, -18, -18); x.quadraticCurveTo(-12, -22, -18, -34); x.fill(); }
+  x.restore();
+}
+
 export function renderDash(d) {
   const W = 1080, rowH = 64, rows = (d.rows || []).slice(0, 14);
   const H = 530 + rows.length * rowH + 90;
@@ -15,12 +62,17 @@ export function renderDash(d) {
 
   x.fillStyle = '#ffffff'; x.fillRect(0, 0, W, H);
   // шапка
-  x.fillStyle = G; x.fillRect(0, 0, W, 210);
-  x.fillStyle = '#fff'; x.font = F('600', 30); x.fillText(fit(d.subtitle, W - 96, F('600', 30)), 48, 62);
-  x.font = F('800', 54); x.fillText(fit(d.title, W - 96, F('800', 54)), 48, 132);
+  x.fillStyle = G; x.fillRect(0, 0, W, 222);
+  x.fillStyle = '#fff'; x.font = F('600', 30); x.fillText(fit(d.subtitle, W - 300, F('600', 30)), 48, 62);
+  x.font = F('800', 50); x.fillText(fit(d.title, W - 300, F('800', 50)), 48, 132);
   const total = Math.max(1, d.total || 0), closed = (d.total || 0) - (d.open || 0);
-  x.fillStyle = 'rgba(255,255,255,.25)'; x.fillRect(48, 166, W - 96, 16);
-  x.fillStyle = '#fff'; x.fillRect(48, 166, (W - 96) * closed / total, 16);
+  x.fillStyle = 'rgba(255,255,255,.25)'; x.fillRect(48, 166, W - 300, 16);
+  x.fillStyle = '#fff'; x.fillRect(48, 166, (W - 300) * closed / total, 16);
+  // настроение: успешно хотя бы половина закрытых и «не дозвонились» не больше одной задачи
+  const happy = d.mood ? d.mood === 'happy' : ((d.success || 0) >= Math.max(1, closed / 2) && (d.noanswer || 0) <= 1);
+  x.fillStyle = 'rgba(255,255,255,.14)'; x.beginPath(); x.arc(W - 130, 112, 96, 0, Math.PI * 2); x.fill();
+  drawRoach(x, W - 130, 124, 0.95, happy);
+  x.fillStyle = '#fff'; x.font = F('700', 22); const mood = happy ? 'Отличный день!' : 'Можно лучше…'; x.fillText(mood, W - 130 - x.measureText(mood).width / 2, 204);
 
   // плитки
   const tiles = [
