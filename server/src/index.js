@@ -4820,8 +4820,14 @@ route('POST', '/api/admin/bot-message', async ({ user, body }) => {
   must(user.isOwner, 403, 'Только главный администратор');
   const to = String(body?.to || '').trim();
   const text = String(body?.text || '').trim();
-  must(to && text, 400, 'Нужны to (tg_id) и text');
-  must(text.length <= 3800, 400, 'Слишком длинный текст (больше 3800 символов) — разбейте на части');
+  // v126: картинка (дашборд) — data URL png/jpeg до 1.5 МБ, text становится подписью (≤ 1000 символов)
+  const img = String(body?.image || '');
+  const im = img.match(/^data:image\/(png|jpeg);base64,([A-Za-z0-9+/=]+)$/);
+  must(!img || im, 400, 'image — только data:image/png или data:image/jpeg;base64');
+  const buf = im ? Buffer.from(im[2], 'base64') : null;
+  must(!buf || buf.length <= 1.5 * 1024 * 1024, 400, 'Картинка больше 1.5 МБ');
+  must(to && (text || buf), 400, 'Нужны to (tg_id) и text или image');
+  must(text.length <= (buf ? 1000 : 3800), 400, buf ? 'Подпись к картинке — до 1000 символов' : 'Слишком длинный текст (больше 3800 символов) — разбейте на части');
   const [u] = await db.query("SELECT tg_id, name, role FROM users WHERE tg_id = $1 AND status = 'active' AND role IN ('admin', 'manager')", [to]);
   must(u, 404, 'Получатель — только активный администратор или менеджер приложения');
   const hour = Date.now() - 3600e3;
@@ -4830,11 +4836,12 @@ route('POST', '/api/admin/bot-message', async ({ user, body }) => {
   botMsgLog.push(Date.now());
   let res;
   try {
-    res = await sendMessage(u.tg_id, escHtml(text));
+    if (buf) { await sendPhotos(u.tg_id, [{ buf, mime: `image/${im[1]}`, caption: escHtml(text) }]); res = {}; }
+    else res = await sendMessage(u.tg_id, escHtml(text));
   } catch (e) {
     throw new HttpError(502, `Telegram не доставил сообщение: ${e.message}. Получатель должен нажать «Start» у бота.`);
   }
-  await audit(user, 'Сообщение от бота', u.name, text.slice(0, 300));
+  await audit(user, buf ? 'Картинка от бота' : 'Сообщение от бота', u.name, text.slice(0, 300));
   return { ok: true, to: u.name, message_id: res?.message_id || null };
 }, { access: 'admin', pin: false });
 
