@@ -38,7 +38,7 @@ import { looksLikeTask, parseTask, staffKeys, TASK_TEMPLATE, zonedIso } from './
 import { editMessage, answerCallback, deleteMessage } from './tgbot.js';
 import { storageOn, uploadMaxBytes, objectKey, headObject, getObject, deleteObject, objectUrl, presign } from './storage.js';
 import { buildRecommendations, PESTS_BY_PROCEDURE } from './recs.js';
-import { handleMgrCommand } from './mgrbot.js';
+import { handleMgrCommand, initMgrWatch } from './mgrbot.js';
 import { botEnabled, sendMessage, sendPhotos, discoverChats, escHtml, setWebhook, webhookSecret, chatTitle } from './tgbot.js';
 import { visitReportHtml } from './pages.js';
 import { importClients, searchLocalClients, getLocalClient, createClient } from './clients.js';
@@ -4940,6 +4940,8 @@ async function xpTotal(tgId) { return Number((await db.query('SELECT COALESCE(SU
 
 // KPI менеджеров, «Звонилка», коуч, напоминания о незаполненных заявках — server/src/sales.js
 const sales = initSales({ db, route, must, str, uid, now, getSetting, setSetting, audit, awardXp, xpTotal, levelOf, publicBase, TZN, notifyTech, taskSummary, pointsConfig });
+// ежедневный обход amoCRM: задачи «Связаться» + сообщение менеджеру от бота (mgrbot.js, v123)
+const mgrWatch = initMgrWatch({ db, getSetting, setSetting });
 // «Мой авто»: машина, заправки, ТО, фотопроверки с ИИ — server/src/car.js
 const car = initCar({ db, route, must, str, uid, now, getSetting, setSetting, audit, awardXp, publicBase, TZN, addNotification });
 /** Всё о выполненном выезде для CRM: текст для примечания + данные клиента, станции, замечания с фото, ссылки на PDF. */
@@ -5708,6 +5710,12 @@ async function handleUpdate(u) {
   }
 
   // списки из amoCRM для офиса (admin/manager) в личке: /zadachi, /zavtra, /obrabotka, /dogovory, /klient …
+  if (c.type === 'private' && cmd === '/obhod' && await isAdminTg(m.from?.id)) {
+    await sendMessage(c.id, '⏳ Смотрю, кого не упустить…');
+    mgrWatch.preview(c.id).catch((e) => { console.error('obhod', e); sendMessage(c.id, '⚠️ Не получилось получить данные из amoCRM.').catch(() => {}); });
+    log('команда /obhod');
+    return;
+  }
   if (c.type === 'private' && cmd.startsWith('/')
     && await handleMgrCommand({ chatId: c.id, fromId: m.from?.id, cmd, text, isOffice: isAdminTg, log })) return;
 

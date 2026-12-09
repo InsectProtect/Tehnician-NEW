@@ -39,6 +39,12 @@ export async function amoGet(pathname) {
   return amo(pathname);
 }
 
+/** POST к amoCRM — только для создания задач менеджеру (mgrbot.js, ежедневный обход клиентов). */
+export async function amoPost(pathname, payload) {
+  if (!amoEnabled) throw new Error('amoCRM не подключена');
+  return amo(pathname, { method: 'POST', body: JSON.stringify(payload) });
+}
+
 function extractAddresses(company) {
   const out = [];
   for (const f of company.custom_fields_values || []) {

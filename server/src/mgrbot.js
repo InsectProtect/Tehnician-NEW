@@ -1,7 +1,7 @@
 // Команды бота для офиса (роли admin/manager) в личке: списки из amoCRM, только чтение.
 // /zadachi, /zavtra, /zadachi 12.12, /prosrocheno, /obrabotka, /dogovory, /klient <телефон или имя>, /komandy
 // Ничего в amoCRM не меняет. Номера полей — через переменные окружения (значения по умолчанию — для Garnet Lux).
-import { amoEnabled, amoGet } from './amo.js';
+import { amoEnabled, amoGet, amoPost } from './amo.js';
 import { sendMessage, escHtml } from './tgbot.js';
 
 const TZ = process.env.TZ_DISPLAY || 'Europe/Chisinau';
@@ -26,6 +26,7 @@ const HELP = [
   '/obrabotka — кому пора повторная обработка',
   '/dogovory — договоры: кончаются или истекли (±30 дней)',
   '/klient 069123456 — карточка клиента (можно имя или название)',
+  '/obhod — кого сегодня не упустить (каждое утро бот сам ставит такие задачи)',
   '',
   '📌 «Не дозвонился» — не результат: закрываем задачу только с ответом «записан на дату», «продлён» или «отказ, потому что…».',
 ].join('\n');
@@ -169,7 +170,7 @@ async function overdueText() {
     '', 'Разберите сначала их: позвонить и закрыть с конкретным ответом.'].join('\n');
 }
 
-async function repeatText() {
+async function repeatDue() {
   const leads = await pipelineLeads();
   const t0 = todayStart();
   const byClient = new Map();
@@ -198,8 +199,13 @@ async function repeatText() {
     if (overdue < -7 || overdue > 120) continue;
     due.push({ key, lead: best, next, overdue, per, price: Number(best.price) || 0 });
   }
-  if (!due.length) return '✅ Сейчас нет клиентов, которым пора повторная обработка.';
   due.sort((a, b) => b.price - a.price);
+  return due;
+}
+
+async function repeatText() {
+  const due = await repeatDue();
+  if (!due.length) return '✅ Сейчас нет клиентов, которым пора повторная обработка.';
   const top = due.slice(0, 30);
   const contacts = await contactsByIds(top.map((d) => firstContact(d.lead)));
   const sum = due.reduce((s, d) => s + d.price, 0);
@@ -335,3 +341,146 @@ export const MGR_MENU = [
   { command: 'klient', description: 'Карточка клиента: /klient телефон' },
   { command: 'komandy', description: 'Все команды' },
 ];
+
+
+// ====================================================================================================
+// Ежедневный обход amoCRM (v123): находит клиентов, которых можно упустить, ставит менеджеру задачу
+// «Связаться» в amoCRM и пишет ему от бота. Не больше WATCH_MAX задач в день, один клиент — раз в 30 дней.
+// Кому писать: env MGR_WATCH_TO (tg_id через запятую), иначе всем активным менеджерам. Время — MGR_WATCH_HOUR (9).
+// Выключить: env MGR_WATCH=off. Отметки: setting `mgr_watch` {day, leads: {leadId: 'YYYY-MM-DD'}}.
+// ====================================================================================================
+const WATCH_ON = String(process.env.MGR_WATCH || 'on') !== 'off';
+const WATCH_HOUR = Number(process.env.MGR_WATCH_HOUR || 9);
+const WATCH_MAX = Number(process.env.MGR_WATCH_MAX || 8);
+const CLOSE_RULE = '⚠️ Закрывать только с конкретным ответом: «записан на дату», «продлён» или «отказ, потому что…». «Не дозвонился» — перенести на завтра, не закрывать.';
+
+const ymd = (at) => { const p = localParts(at); return `${p.y}-${pad(p.m)}-${pad(p.d)}`; };
+
+async function openTaskLeads() {
+  const tasks = await all('/tasks?filter[is_completed]=0&filter[entity_type]=leads', 'tasks', 20);
+  return new Set(tasks.map((t) => t.entity_id));
+}
+
+/** Кандидаты: новые обращения без ответа, договоры, повторная обработка. */
+async function watchCandidates() {
+  const leads = await pipelineLeads();
+  const names = await statusNames();
+  const newIds = new Set([...names].filter(([, n]) => /нов/i.test(n) && /заявк|обращ|лид/i.test(n)).map(([id]) => id));
+  const t0 = todayStart();
+  const out = [];
+  // 1) новые обращения за 3 дня, так и стоят на первом этапе
+  for (const l of leads) {
+    if (!newIds.has(l.status_id) || (l.created_at || 0) < t0 - 3 * DAY) continue;
+    out.push({ lead: l, kind: 'new', prio: 0, price: Number(l.price) || 0,
+      reason: `Новое обращение ${fmtDate(l.created_at)} — до сих пор без ответа`,
+      say: 'Здравствуйте! Вы оставляли заявку в Insect Protect — расскажите, что беспокоит, и я сразу подберу время выезда.' });
+  }
+  // 2) договоры: истёк за 14 дней или кончается в ближайшие 14
+  const byClient = new Map();
+  for (const l of leads) {
+    const d = Number(fieldVal(l, F_CONTRACT));
+    if (!d) continue;
+    const key = firstContact(l) || `n:${cleanName(l.name).toLowerCase()}`;
+    const cur = byClient.get(key);
+    if (!cur || d > cur.d) byClient.set(key, { d, lead: l });
+  }
+  for (const x of byClient.values()) {
+    if (x.d < t0 - 14 * DAY || x.d > t0 + 14 * DAY) continue;
+    out.push({ lead: x.lead, kind: 'contract', prio: 1, price: Number(x.lead.price) || 0,
+      reason: x.d < t0 ? `Договор истёк ${fmtDate(x.d)} — продлить` : `Договор кончается ${fmtDate(x.d)} — продлить`,
+      say: 'Ваш договор заканчивается — продлеваем на год на тех же условиях? Сразу запишу на обработку.' });
+  }
+  // 3) повторная обработка: срок прошёл, но не больше 45 дней
+  for (const d of await repeatDue()) {
+    if (d.overdue < 0 || d.overdue > 45) continue;
+    out.push({ lead: d.lead, kind: 'repeat', prio: 2, price: d.price,
+      reason: d.overdue === 0 ? `Сегодня срок повторной обработки (раз в ${d.per.label})` : `Повторная обработка просрочена на ${d.overdue} дн. (раз в ${d.per.label})`,
+      say: 'Подошёл срок плановой обработки — чтобы вредители не вернулись. Какой день вам удобен на этой неделе?' });
+  }
+  return out;
+}
+
+async function pickToday(state) {
+  const open = await openTaskLeads();
+  const recent = state.leads || {};
+  const cut = ymd(nowSec() - 30 * DAY);
+  const seen = new Set();
+  return (await watchCandidates())
+    .filter((c) => {
+      const id = c.lead.id;
+      if (open.has(id) || seen.has(id) || (recent[id] && recent[id] >= cut)) return false;
+      seen.add(id);
+      return true;
+    })
+    .sort((a, b) => a.prio - b.prio || b.price - a.price)
+    .slice(0, WATCH_MAX);
+}
+
+async function createTasks(picked) {
+  const p = localParts(nowSec());
+  const due = p.hh < 15 ? dayStart(p.y, p.m, p.d) + 17 * 3600 : dayStart(p.y, p.m, p.d) + DAY + 12 * 3600;
+  const payload = picked.map((c) => ({
+    entity_id: c.lead.id, entity_type: 'leads', task_type_id: 1, complete_till: due,
+    ...(c.lead.responsible_user_id ? { responsible_user_id: c.lead.responsible_user_id } : {}),
+    text: `${c.reason}. ${c.price ? `≈${lei(c.price)}. ` : ''}Что сказать: «${c.say}» ${CLOSE_RULE}`,
+  }));
+  if (!payload.length) return [];
+  const r = await amoPost('/tasks', payload);
+  return (r?._embedded?.tasks || []).map((t) => t.id);
+}
+
+function watchMessage(picked, contacts, when = 'на сегодня') {
+  if (!picked.length) return '';
+  const sum = picked.reduce((s, c) => s + c.price, 0);
+  const lines = picked.map((c, i) => {
+    const ph = phonesOf(contacts.get(firstContact(c.lead)))[0] || 'нет номера';
+    return `${i + 1}. <b>${escHtml(cleanName(c.lead.name))}</b> — ${escHtml(ph)}${c.price ? ` — ~${escHtml(lei(c.price))}` : ''}\n   ${escHtml(c.reason)}\n   💬 <i>«${escHtml(c.say)}»</i>`;
+  });
+  return [`🔔 <b>Не упустить клиентов</b> · ${picked.length} · ~${escHtml(lei(sum))}`,
+    `Я поставил задачи в amoCRM ${when} — наберите, пожалуйста:`, '', ...lines, '',
+    '📌 Закрываем задачу только с ответом: «записан на дату», «продлён» или «отказ, потому что…». Не дозвонились — перенесите на завтра.',
+    'Все списки — /komandy'].join('\n');
+}
+
+let watchRunning = false;
+/** Один обход. force — без проверки часа/дня (команда /obhod от владельца или админа). */
+export async function runWatch({ db, getSetting, setSetting, force = false, dry = false } = {}) {
+  if (!amoEnabled || watchRunning) return { skipped: true };
+  const p = localParts(nowSec());
+  const today = `${p.y}-${pad(p.m)}-${pad(p.d)}`;
+  const state = (await getSetting('mgr_watch')) || {};
+  if (!force && (!WATCH_ON || p.hh < WATCH_HOUR || state.day === today || new Date(Date.UTC(p.y, p.m - 1, p.d)).getUTCDay() === 0)) return { skipped: true };
+  if (!force && !state.day) { await setSetting('mgr_watch', { ...state, day: today }); return { skipped: true, first: true }; } // первый запуск после деплоя — начинаем со следующего утра
+  watchRunning = true;
+  try {
+    if (!dry) await setSetting('mgr_watch', { ...state, day: today }); // один раз в день, даже если дальше ошибка
+    const picked = await pickToday(state);
+    const contacts = await contactsByIds(picked.map((c) => firstContact(c.lead)));
+    const html = watchMessage(picked, contacts, p.hh < 15 ? 'на сегодня' : 'на завтра');
+    if (dry) return { picked, html };
+    if (!picked.length) return { picked: [] };
+    const ids = await createTasks(picked);
+    const leadsMark = { ...(state.leads || {}) };
+    const cut = ymd(nowSec() - 40 * DAY);
+    for (const k of Object.keys(leadsMark)) if (leadsMark[k] < cut) delete leadsMark[k];
+    for (const c of picked) leadsMark[c.lead.id] = today;
+    await setSetting('mgr_watch', { day: today, leads: leadsMark, last: { at: new Date().toISOString(), tasks: ids.length } });
+    const to = String(process.env.MGR_WATCH_TO || '').split(',').map((x) => x.trim()).filter(Boolean);
+    const rcpt = to.length ? to : (await db.query("SELECT tg_id FROM users WHERE status = 'active' AND role = 'manager'")).map((r) => r.tg_id);
+    for (const tg of rcpt) await sendLong(tg, html).catch((e) => console.error('watch send', tg, e.message));
+    return { picked, tasks: ids.length, sent: rcpt.length };
+  } finally {
+    watchRunning = false;
+  }
+}
+
+export function initMgrWatch(ctx) {
+  setInterval(() => { runWatch(ctx).catch((e) => console.error('mgr watch:', e.message)); }, 5 * 60000).unref?.();
+  return {
+    /** /obhod — показать, кого обход выберет сейчас (без задач и рассылки). */
+    async preview(chatId) {
+      const r = await runWatch({ ...ctx, force: true, dry: true });
+      await sendLong(chatId, r.html || '✅ Сейчас некого добавлять: у всех потенциальных клиентов уже есть задачи.');
+    },
+  };
+}
