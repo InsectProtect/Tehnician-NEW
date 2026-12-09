@@ -1,7 +1,7 @@
 // Картинка-дашборд итогов звонков менеджера (рисуется в браузере, без библиотек).
 // Используют расписания Claude: const { renderDash } = await import('/claude-dash.js'); const png = renderDash(data);
-// data = { title, subtitle, total, success, successSum, refused, noanswer, other, open,
-//          rows: [{ client, result, kind: 'ok'|'no'|'na'|'open'|'other', sum }] }
+// data = { title, subtitle, total, success, successSum, refused, noanswer, other, open, gone (компания закрылась — не минус),
+//          rows: [{ client, result, kind: 'ok'|'no'|'na'|'open'|'other'|'gone', sum }] }
 
 // Талисман — мультяшный таракан: весёлый, если день удачный, грустный — если нет.
 function drawRoach(x, cx, cy, sc, happy) {
@@ -55,7 +55,7 @@ export function renderDash(d) {
   const c = document.createElement('canvas'); c.width = W; c.height = H;
   const x = c.getContext('2d');
   const G = '#8e1b2e', INK = '#141012', MUT = '#6b5d61', LINE = '#ecdde0', PALE = '#fbe3e7';
-  const COL = { ok: '#1d7a46', no: '#c0392b', na: '#b9770e', open: '#6b5d61', other: '#2f6db5' };
+  const COL = { ok: '#1d7a46', no: '#c0392b', na: '#b9770e', open: '#6b5d61', other: '#2f6db5', gone: '#8a8a8a' };
   const F = (w, s) => `${w} ${s}px "Segoe UI", system-ui, sans-serif`;
   const lei = (v) => `${Math.round(Number(v) || 0).toLocaleString('ru-RU').replace(/ /g, ' ')} лей`;
   const fit = (t, max, font) => { x.font = font; let s = String(t || ''); while (s.length > 1 && x.measureText(s).width > max) s = s.slice(0, -2); return s === String(t || '') ? s : s + '…'; };
@@ -69,7 +69,9 @@ export function renderDash(d) {
   x.fillStyle = 'rgba(255,255,255,.25)'; x.fillRect(48, 166, W - 300, 16);
   x.fillStyle = '#fff'; x.fillRect(48, 166, (W - 300) * closed / total, 16);
   // настроение: успешно хотя бы половина закрытых и «не дозвонились» не больше одной задачи
-  const happy = d.mood ? d.mood === 'happy' : ((d.success || 0) >= Math.max(1, closed / 2) && (d.noanswer || 0) <= 1);
+  // «компания закрылась» (gone) — не минус: не входит в расчёт настроения
+  const counted = closed - (d.gone || 0);
+  const happy = d.mood ? d.mood === 'happy' : ((d.success || 0) >= Math.max(1, counted / 2) && (d.noanswer || 0) <= 1);
   x.fillStyle = 'rgba(255,255,255,.14)'; x.beginPath(); x.arc(W - 130, 108, 88, 0, Math.PI * 2); x.fill();
   drawRoach(x, W - 130, 116, 0.62, happy);
   x.fillStyle = '#fff'; x.font = F('700', 22); const mood = happy ? 'Отличный день!' : 'Можно лучше…'; x.fillText(mood, W - 130 - x.measureText(mood).width / 2, 204);
@@ -91,7 +93,7 @@ export function renderDash(d) {
   x.fillStyle = INK; x.font = F('600', 28);
   x.fillText(`Записано / продлено на ~${lei(d.successSum)}`, 48, 440);
   x.fillStyle = MUT; x.font = F('400', 22);
-  x.fillText('Успешно — записан на дату или продлён договор.', 48, 470); x.fillText('«Не дозвонились» — не результат: задача переносится.', 48, 498);
+  x.fillText('Успешно — записан на дату или продлён договор.', 48, 470); x.fillText(`«Не дозвонились» — не результат: задача переносится.${d.gone ? `  Компания закрылась: ${d.gone} — не в минус.` : ''}`, 48, 498);
 
   // строки
   let y = 530;
