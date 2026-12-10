@@ -4870,6 +4870,7 @@ route('GET', '/api/admin/assistant-log', async ({ user, query }) => {
     messages: chat.map((r) => ({ at: r.created_at, tg_id: r.tg_id, name: names.get(String(r.tg_id)) || r.tg_id, role: r.role === 'user' ? 'вопрос' : 'ответ', text: r.text })),
     task_plans: tasks.map((r) => ({ at: r.created_at, name: names.get(String(r.by_tg)) || r.by_tg, kind: r.kind, status: r.status, result: r.result, count: (() => { try { return JSON.parse(r.items || '[]').length; } catch { return 0; } })(), decided_at: r.decided_at })),
     dispatch: disp.map((r) => ({ at: r.created_at, name: names.get(String(r.by_tg)) || r.by_tg, day: r.day, status: r.status, decided_at: r.decided_at })),
+    ...(query?.month && /^\d{4}-\d{2}$/.test(String(query.month)) ? { markdown: await assistant.journalMarkdown(String(query.month)) } : {}),
   };
 }, { access: 'admin', pin: false });
 
@@ -4988,7 +4989,8 @@ const sales = initSales({ db, route, must, str, uid, now, getSetting, setSetting
 // ежедневный обход amoCRM: задачи «Связаться» + сообщение менеджеру от бота (mgrbot.js, v123)
 const mgrWatch = initMgrWatch({ db, getSetting, setSetting });
 const dispatch = initDispatch({ db, getSetting, audit, isAllowed: assistantAllowed });
-const assistant = initAssistant({ db, audit, dispatch });
+const assistant = initAssistant({ db, audit, dispatch, getSetting, setSetting,
+  linkFor: (ym) => (publicBase() ? `${publicBase()}/r/asst/${ym}.md?${signLink(`asst:${ym}`, 3600 * 24 * 60)}` : null) });
 // «Мой авто»: машина, заправки, ТО, фотопроверки с ИИ — server/src/car.js
 const car = initCar({ db, route, must, str, uid, now, getSetting, setSetting, audit, awardXp, publicBase, TZN, addNotification });
 /** Всё о выполненном выезде для CRM: текст для примечания + данные клиента, станции, замечания с фото, ссылки на PDF. */
@@ -7509,6 +7511,17 @@ async function handlePrintable(req, res, url) {
       'Content-Disposition': `inline; filename="act.pdf"; filename*=UTF-8''${encodeURIComponent(pdfName(v))}`,
     });
     res.end(pdf);
+    return true;
+  }
+  m = url.pathname.match(/^\/r\/asst\/(\d{4}-\d{2})\.md$/);
+  if (m) {
+    if (!verifyLink(`asst:${m[1]}`, url.searchParams.get('exp'), url.searchParams.get('sig'))) return sendText(res, 403, 'Ссылка недействительна');
+    const buf = Buffer.from(await assistant.journalMarkdown(m[1]), 'utf8');
+    res.writeHead(200, {
+      'Content-Type': 'text/markdown; charset=utf-8', 'Content-Length': buf.length, 'Cache-Control': 'no-store',
+      'Content-Disposition': `attachment; filename="assistant-${m[1]}.md"; filename*=UTF-8''${encodeURIComponent(`Журнал помощника ${m[1]}.md`)}`,
+    });
+    res.end(buf);
     return true;
   }
   m = url.pathname.match(/^\/r\/trend\/([\w-]+)\.pdf$/);

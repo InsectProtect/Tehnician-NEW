@@ -46,7 +46,78 @@ function dayRange(arg) {
   return { from: start.toISOString(), to: new Date(start.getTime() + 86400e3).toISOString(), label: `${String(d).padStart(2, '0')}.${String(m).padStart(2, '0')}` };
 }
 
-export function initAssistant({ db, audit, dispatch }) {
+const REPORT_TO = () => String(process.env.ASSISTANT_REPORT_TO || '146327733').split(',').map((x) => x.trim()).filter(Boolean);
+const REPORT_HOUR = Number(process.env.ASSISTANT_REPORT_HOUR || 19);
+const KIND_RU = { warm: 'тёплые клиенты', repeat: 'повторная обработка', contracts: 'договоры', new: 'новые обращения' };
+const STATUS_RU = { new: 'ждёт кнопки', done: 'создано', cancelled: 'отменено', working: 'создаётся', applied: 'применено' };
+const fmtLocal = (iso, opts) => new Intl.DateTimeFormat('ru-RU', { timeZone: TZ, ...opts }).format(new Date(iso));
+const hm = (iso) => fmtLocal(iso, { hour: '2-digit', minute: '2-digit' });
+const dmy = (iso) => fmtLocal(iso, { day: '2-digit', month: '2-digit', year: 'numeric' });
+
+export function initAssistant({ db, audit, dispatch, getSetting, setSetting, linkFor }) {
+  async function names() { return new Map((await db.query('SELECT tg_id, name FROM users')).map((u) => [String(u.tg_id), u.name])); }
+  async function periodData(from, to) {
+    const chat = await db.query('SELECT tg_id, role, text, created_at FROM bot_chat WHERE created_at >= $1 AND created_at < $2 ORDER BY created_at', [from, to]);
+    const tasks = await db.query('SELECT by_tg, kind, status, result, items, created_at FROM crm_task_plans WHERE created_at >= $1 AND created_at < $2 ORDER BY created_at', [from, to]).catch(() => []);
+    const disp = await db.query('SELECT by_tg, day, status, created_at FROM dispatch_plans WHERE created_at >= $1 AND created_at < $2 ORDER BY created_at', [from, to]).catch(() => []);
+    return { chat, tasks, disp, nm: await names() };
+  }
+  const cnt = (items) => { try { return JSON.parse(items || '[]').length; } catch { return 0; } };
+
+  /** Журнал месяца (ГГГГ-ММ) в Markdown: дни, вопросы и ответы, задачи, распределения. */
+  async function journalMarkdown(ym) {
+    const [y, m] = ym.split('-').map(Number);
+    const from = new Date(Date.UTC(y, m - 1, 1) - 3 * 3600e3).toISOString();
+    const to = new Date(Date.UTC(y, m, 1) + 3 * 3600e3).toISOString();
+    const D = await periodData(from, to);
+    const key = (iso) => fmtLocal(iso, { year: 'numeric', month: '2-digit' });
+    const inMonth = (iso) => { const p = key(iso).split('.'); return Number(p[1]) === y && Number(p[0]) === m; };
+    const days = new Map();
+    const push = (iso, line) => { if (!inMonth(iso)) return; const d = dmy(iso); if (!days.has(d)) days.set(d, []); days.get(d).push(line); };
+    for (const r of D.chat) {
+      const who = D.nm.get(String(r.tg_id)) || r.tg_id;
+      if (r.role === 'user') push(r.created_at, `**${hm(r.created_at)} · ${who}** — ${r.text.replace(/\n+/g, ' ')}`);
+      else push(r.created_at, `> ${r.text.replace(/\n+/g, ' ').slice(0, 800)}${r.text.length > 800 ? '…' : ''}`);
+    }
+    for (const t of D.tasks) push(t.created_at, `📝 ${hm(t.created_at)} · ${D.nm.get(String(t.by_tg)) || t.by_tg}: задачи amoCRM — ${KIND_RU[t.kind] || t.kind}, ${cnt(t.items)} клиент(ов) — ${STATUS_RU[t.status] || t.status}${t.result ? ` (${t.result})` : ''}`);
+    for (const d of D.disp) push(d.created_at, `🚐 ${hm(d.created_at)} · ${D.nm.get(String(d.by_tg)) || d.by_tg}: распределение выездов на ${d.day} — ${STATUS_RU[d.status] || d.status}`);
+    const L = [`# Журнал помощника Claude — ${String(m).padStart(2, '0')}.${y}`, '', 'Бот @IPinsect_bot: кто что спрашивал, что ответил бот, задачи и распределения.', ''];
+    if (!days.size) L.push('Запросов не было.');
+    for (const [d, lines] of days) L.push(`## ${d}`, '', ...lines.map((x) => `${x}\n`), '');
+    return L.join('\n');
+  }
+
+  /** Вечерний отчёт владельцу (без ИИ — по журналу). */
+  async function dailyReport(force = false) {
+    const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23', weekday: 'short' }).formatToParts(new Date()).map((x) => [x.type, x.value]));
+    const today = `${p.year}-${p.month}-${p.day}`;
+    if (!force) {
+      if (p.weekday === 'Sun' || Number(p.hour) < REPORT_HOUR) return;
+      const st = (await getSetting?.('asst_report', null)) || {};
+      if (st.day === today) return;
+      await setSetting?.('asst_report', { day: today });
+    }
+    const from = dayRange('today').from;
+    const D = await periodData(from, new Date().toISOString());
+    const qs = D.chat.filter((r) => r.role === 'user');
+    if (!qs.length && !D.tasks.length && !D.disp.length && !force) return;
+    const by = new Map();
+    for (const q of qs) { const n = D.nm.get(String(q.tg_id)) || q.tg_id; by.set(n, (by.get(n) || 0) + 1); }
+    const answerAfter = (q) => D.chat.find((r) => r.role === 'assistant' && r.tg_id === q.tg_id && r.created_at >= q.created_at);
+    const refusal = /только администратор|решает владелец|уточни у (ад|владельца)|напиши ад|в данных этого нет|нет данных|не подключен|не могу/i;
+    const L = [`🤖 Помощник за ${p.day}.${p.month}: ${qs.length} вопрос(ов)${by.size ? ` (${[...by].map(([n, c]) => `${n} ${c}`).join(', ')})` : ''}`];
+    if (qs.length) L.push('', ...qs.slice(-12).map((q) => { const a = answerAfter(q); return `${hm(q.created_at)} ${D.nm.get(String(q.tg_id)) || q.tg_id}: ${q.text.replace(/\s+/g, ' ').slice(0, 120)}${a ? ` → ${a.text.replace(/\s+/g, ' ').slice(0, 120)}` : ''}`; }));
+    if (qs.length > 12) L.push(`…и ещё ${qs.length - 12} — в журнале.`);
+    if (D.tasks.length) L.push('', '📝 Задачи amoCRM:', ...D.tasks.map((t) => `• ${D.nm.get(String(t.by_tg)) || t.by_tg} — ${KIND_RU[t.kind] || t.kind}, ${cnt(t.items)} — ${STATUS_RU[t.status] || t.status}`));
+    if (D.disp.length) L.push('', '🚐 Распределения:', ...D.disp.map((d) => `• ${D.nm.get(String(d.by_tg)) || d.by_tg} — на ${d.day}: ${STATUS_RU[d.status] || d.status}`));
+    const refused = qs.filter((q) => { const a = answerAfter(q); return a && refusal.test(a.text); });
+    if (refused.length) L.push('', '⚠️ Отказы и «нет данных»:', ...refused.map((q) => `• ${hm(q.created_at)} ${D.nm.get(String(q.tg_id)) || q.tg_id}: ${q.text.replace(/\s+/g, ' ').slice(0, 100)}`));
+    const link = linkFor?.(`${p.year}-${p.month}`);
+    if (link) L.push('', `📒 Журнал за месяц (скачать): ${link}`);
+    for (const to of REPORT_TO()) await sendMessage(to, escHtml(L.join('\n').slice(0, 3900))).catch((e) => console.error('asst report', e.message));
+  }
+  setInterval(() => { dailyReport().catch((e) => console.error('asst report', e)); }, 5 * 60000);
+
   async function appTasks(arg) {
     const r = dayRange(arg);
     const rows = await db.query(
@@ -256,5 +327,5 @@ export function initAssistant({ db, audit, dispatch }) {
     return true;
   }
 
-  return { handle, onCallback };
+  return { handle, onCallback, journalMarkdown, dailyReport };
 }
