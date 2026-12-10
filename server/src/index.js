@@ -7117,6 +7117,7 @@ async function handleCallback(q) {
   }
   if (await car.handleCallback(q)) return;
   if (await dispatch.onCallback(q)) return;
+  if (await assistant.onCallback(q)) return;
   if (data.startsWith('anok:') || data.startsWith('anno:')) {
     if (!(await isAdminTg(q.from?.id))) return answerCallback(q.id, 'Только администратор');
     const [v] = await db.query('SELECT * FROM visits WHERE id = $1', [data.slice(5)]);

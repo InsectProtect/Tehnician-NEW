@@ -535,6 +535,8 @@ const MIGRATIONS = [
   "CREATE TABLE IF NOT EXISTS bot_chat (id TEXT PRIMARY KEY, tg_id TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL)",
   'CREATE INDEX IF NOT EXISTS bot_chat_user_idx ON bot_chat (tg_id, created_at)',
   // v134: распределение выездов из таблицы по техникам (план → «Применить»)
+  // v136: задачи в amoCRM по рабочим спискам (помощник: план → «Создать»)
+  "CREATE TABLE IF NOT EXISTS crm_task_plans (id TEXT PRIMARY KEY, by_tg TEXT NOT NULL, kind TEXT NOT NULL, items TEXT NOT NULL, per_day INTEGER NOT NULL DEFAULT 15, status TEXT NOT NULL DEFAULT 'new', result TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, decided_at TEXT)",
   "CREATE TABLE IF NOT EXISTS dispatch_plans (id TEXT PRIMARY KEY, day TEXT NOT NULL, by_tg TEXT NOT NULL, plan TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new', created_at TEXT NOT NULL, decided_by TEXT, decided_at TEXT)",
 ];
 

@@ -476,6 +476,68 @@ async function createTasks(picked, prefix = '') {
   return (r?._embedded?.tasks || []).map((t) => t.id);
 }
 
+// ---------- v136: задачи «Связаться» по рабочим спискам — для помощника (план → кнопка «Создать») ----------
+/** Кандидаты по виду списка без открытых задач. kind: warm | repeat | contracts | new */
+export async function listCandidates(kind) {
+  const cr = await amoCreds();
+  if (!cr) throw new Error('amoCRM не подключена к серверу');
+  crmDomain = cr.domain;
+  const all0 = await watchCandidates();
+  const t0 = todayStart();
+  let list = all0;
+  if (kind === 'repeat') {
+    list = (await repeatDue()).filter((d) => d.overdue >= 0).map((d) => ({ lead: d.lead, kind: 'repeat', prio: 2, price: d.price,
+      reason: d.overdue === 0 ? `Сегодня срок повторной обработки (раз в ${d.per.label})` : `Повторная обработка просрочена на ${d.overdue} дн. (раз в ${d.per.label})`,
+      say: 'Подошёл срок плановой обработки — чтобы вредители не вернулись. Какой день вам удобен на этой неделе?' }));
+  } else if (kind === 'contracts') {
+    const leads = await pipelineLeads();
+    const byClient = new Map();
+    for (const l of leads) {
+      const d = Number(fieldVal(l, F_CONTRACT)); if (!d) continue;
+      const key = firstContact(l) || `n:${cleanName(l.name).toLowerCase()}`;
+      const cur = byClient.get(key); if (!cur || d > cur.d) byClient.set(key, { d, lead: l });
+    }
+    list = [...byClient.values()].filter((x) => x.d >= t0 - 30 * DAY && x.d <= t0 + 30 * DAY).map((x) => ({ lead: x.lead, kind: 'contract', prio: 1, price: Number(x.lead.price) || 0,
+      reason: x.d < t0 ? `Договор истёк ${fmtDate(x.d)} — продлить` : `Договор кончается ${fmtDate(x.d)} — продлить`,
+      say: 'Ваш договор заканчивается — продлеваем на год на тех же условиях? Сразу запишу на обработку.' }));
+  } else if (kind === 'new') list = all0.filter((c) => c.kind === 'new');
+  else if (kind === 'warm') {
+    const rep = await listCandidates('repeat');
+    const con = await listCandidates('contracts');
+    const seen = new Set(); list = [];
+    for (const c of [...con, ...rep]) { if (seen.has(c.lead.id)) continue; seen.add(c.lead.id); list.push(c); }
+  }
+  const busy = await openTaskLeads();
+  const out = list.filter((c) => !busy.has(c.lead.id)).sort((a, b) => a.prio - b.prio || b.price - a.price);
+  const contacts = await contactsByIds(out.map((c) => firstContact(c.lead)));
+  return out.map((c) => ({ lead_id: c.lead.id, name: cleanName(c.lead.name), phone: phonesOf(contacts.get(firstContact(c.lead)))[0] || '', price: c.price, reason: c.reason, say: c.say, responsible: c.lead.responsible_user_id || null }));
+}
+
+/** Создаёт задачи по сохранённому списку: perDay в день, начиная с сегодня (после 15:00 — с завтра), без воскресений. */
+export async function createListTasks(items, perDay = 15) {
+  const p = localParts(nowSec());
+  let day = p.hh < 15 ? dayStart(p.y, p.m, p.d) : dayStart(p.y, p.m, p.d) + DAY + 3600;
+  const norm = (at) => { const q = localParts(at); return dayStart(q.y, q.m, q.d); };
+  day = norm(day);
+  const busy = await openTaskLeads(); // перепроверка: вдруг задачу уже поставили
+  const fresh = items.filter((c) => !busy.has(c.lead_id));
+  const payload = []; let n = 0;
+  for (const c of fresh) {
+    if (n === perDay) { n = 0; day = norm(day + DAY + 3600); }
+    while (new Date((day + 12 * 3600) * 1000).getUTCDay() === 0) day = norm(day + DAY + 3600);
+    n += 1;
+    payload.push({ entity_id: c.lead_id, entity_type: 'leads', task_type_id: 1, complete_till: day + 17 * 3600,
+      ...(c.responsible ? { responsible_user_id: c.responsible } : {}),
+      text: `${c.reason}. ${c.price ? `≈${lei(c.price)}. ` : ''}Что сказать: «${c.say}» ${CLOSE_RULE}` });
+  }
+  const ids = [];
+  for (let i = 0; i < payload.length; i += 50) {
+    const r = await amoPost('/tasks', payload.slice(i, i + 50));
+    ids.push(...(r?._embedded?.tasks || []).map((t) => t.id));
+  }
+  return { created: ids.length, skipped: items.length - fresh.length, last_day: payload.length ? fmtDate(payload[payload.length - 1].complete_till) : '' };
+}
+
 function watchMessage(picked, contacts, when = 'на сегодня') {
   if (!picked.length) return '';
   const sum = picked.reduce((s, c) => s + c.price, 0);
