@@ -17,6 +17,15 @@ export const assistantAllowed = (tg) => ALLOWED().includes(String(tg));
 
 export const assistantOn = () => Boolean(KEY()) && String(process.env.ASSISTANT || 'on') !== 'off';
 
+// v140: кому можно передавать задачи (второй менеджер). env ASSIGNEES — JSON {key:{name, amo, tg, aliases[]}}
+const ASSIGNEES = (() => {
+  try { if (process.env.ASSIGNEES) return JSON.parse(process.env.ASSIGNEES); } catch { /* по умолчанию */ }
+  return { sasha: { name: 'Саша', amo: 12428850, tg: '8253918452', aliases: ['саша', 'саше', 'сашу', 'алекс', 'алексу', 'alex', 'sasha', 'alexandr', 'александр', 'matei'] } };
+})();
+const findAssignee = (q) => {
+  const k = String(q || '').toLowerCase().trim();
+  return Object.entries(ASSIGNEES).find(([key, a]) => key === k || (a.aliases || []).some((x) => k.includes(x)) || String(a.name).toLowerCase() === k)?.[1] || null;
+};
 const TOOLS = [
   { name: 'crm_tasks', description: 'Задачи менеджеров в amoCRM на день (клиент, телефон, сумма, текст задачи). date: "today", "tomorrow" или "ДД.ММ".', input_schema: { type: 'object', properties: { date: { type: 'string' } } } },
   { name: 'crm_overdue', description: 'Просроченные открытые задачи в amoCRM.', input_schema: { type: 'object', properties: {} } },
@@ -49,15 +58,6 @@ function dayRange(arg) {
 
 const REPORT_TO = () => String(process.env.ASSISTANT_REPORT_TO || '146327733').split(',').map((x) => x.trim()).filter(Boolean);
 const REPORT_HOUR = Number(process.env.ASSISTANT_REPORT_HOUR || 19);
-// v140: кому можно передавать задачи (второй менеджер). env ASSIGNEES — JSON {key:{name, amo, tg, aliases[]}}
-const ASSIGNEES = (() => {
-  try { if (process.env.ASSIGNEES) return JSON.parse(process.env.ASSIGNEES); } catch { /* по умолчанию */ }
-  return { sasha: { name: 'Саша', amo: 12428850, tg: '8253918452', aliases: ['саша', 'саше', 'сашу', 'алекс', 'алексу', 'alex', 'sasha', 'alexandr', 'александр', 'matei'] } };
-})();
-const findAssignee = (q) => {
-  const k = String(q || '').toLowerCase().trim();
-  return Object.entries(ASSIGNEES).find(([key, a]) => key === k || (a.aliases || []).some((x) => k.includes(x)) || String(a.name).toLowerCase() === k)?.[1] || null;
-};
 const KIND_RU = { warm: 'тёплые клиенты', repeat: 'повторная обработка', contracts: 'договоры', new: 'новые обращения' };
 const STATUS_RU = { new: 'ждёт кнопки', done: 'создано', cancelled: 'отменено', working: 'создаётся', applied: 'применено' };
 const fmtLocal = (iso, opts) => new Intl.DateTimeFormat('ru-RU', { timeZone: TZ, ...opts }).format(new Date(iso));
