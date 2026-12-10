@@ -38,7 +38,7 @@ import { looksLikeTask, parseTask, staffKeys, TASK_TEMPLATE, zonedIso } from './
 import { editMessage, answerCallback, deleteMessage } from './tgbot.js';
 import { storageOn, uploadMaxBytes, objectKey, headObject, getObject, deleteObject, objectUrl, presign } from './storage.js';
 import { buildRecommendations, PESTS_BY_PROCEDURE } from './recs.js';
-import { handleMgrCommand, initMgrWatch, watchTest, watchTestCleanup } from './mgrbot.js';
+import { handleMgrCommand, initMgrWatch, watchTest, watchTestCleanup, amoPing } from './mgrbot.js';
 import { initAssistant, assistantAllowed } from './assistant.js';
 import { initDispatch } from './dispatch.js';
 import { botEnabled, sendMessage, sendPhotos, discoverChats, escHtml, setWebhook, webhookSecret, chatTitle } from './tgbot.js';
@@ -4859,8 +4859,9 @@ route('POST', '/api/admin/bot-message', async ({ user, body }) => {
 // v137: журнал помощника Claude — кто что спрашивал (для отчёта владельцу и журнала на компьютере). Только владелец.
 route('GET', '/api/admin/assistant-log', async ({ user, query }) => {
   must(user.isOwner, 403, 'Только главный администратор');
-  const from = String(query?.from || new Date(Date.now() - 86400e3).toISOString());
-  const to = String(query?.to || new Date().toISOString());
+  const qp = (k) => (query?.get ? query.get(k) : query?.[k]) || ''; // v144: query — URLSearchParams
+  const from = String(qp('from') || new Date(Date.now() - 86400e3).toISOString());
+  const to = String(qp('to') || new Date().toISOString());
   const names = new Map((await db.query('SELECT tg_id, name FROM users')).map((u) => [String(u.tg_id), u.name]));
   const chat = await db.query('SELECT tg_id, role, text, created_at FROM bot_chat WHERE created_at >= $1 AND created_at < $2 ORDER BY created_at', [from, to]);
   const tasks = await db.query('SELECT by_tg, kind, status, result, created_at, decided_at, items FROM crm_task_plans WHERE created_at >= $1 AND created_at < $2 ORDER BY created_at', [from, to]).catch(() => []);
@@ -4870,18 +4871,22 @@ route('GET', '/api/admin/assistant-log', async ({ user, query }) => {
     messages: chat.map((r) => ({ at: r.created_at, tg_id: r.tg_id, name: names.get(String(r.tg_id)) || r.tg_id, role: r.role === 'user' ? 'вопрос' : 'ответ', text: r.text })),
     task_plans: tasks.map((r) => ({ at: r.created_at, name: names.get(String(r.by_tg)) || r.by_tg, kind: r.kind, status: r.status, result: r.result, count: (() => { try { return JSON.parse(r.items || '[]').length; } catch { return 0; } })(), decided_at: r.decided_at })),
     dispatch: disp.map((r) => ({ at: r.created_at, name: names.get(String(r.by_tg)) || r.by_tg, day: r.day, status: r.status, decided_at: r.decided_at })),
-    ...(query?.month && /^\d{4}-\d{2}$/.test(String(query.month)) ? { markdown: await assistant.journalMarkdown(String(query.month)) } : {}),
+    ...(/^\d{4}-\d{2}$/.test(String(qp('month'))) ? { markdown: await assistant.journalMarkdown(String(qp('month'))) } : {}),
   };
 }, { access: 'admin', pin: false });
 
 // v139: очередь запросов к amoCRM (пока у сервера нет ключа) — её выполняет Claude на компьютере владельца. Только владелец.
+route('GET', '/api/admin/amo-check', async ({ user }) => {
+  must(user.isOwner, 403, 'Только главный администратор');
+  return amoPing();
+}, { access: 'admin', pin: false });
 route('GET', '/api/admin/amo-queue', async ({ user }) => {
   must(user.isOwner, 403, 'Только главный администратор');
   return { items: await assistant.queueList() };
 }, { access: 'admin', pin: false });
 route('GET', '/api/admin/day-data', async ({ user, query }) => {
   must(user.isOwner, 403, 'Только главный администратор');
-  return { text: await assistant.dayData(String(query?.date || 'today')) };
+  return { text: await assistant.dayData(String((query?.get ? query.get('date') : query?.date) || 'today')) };
 }, { access: 'admin', pin: false });
 route('POST', '/api/admin/amo-queue/:id/answer', async ({ user, params, body }) => {
   must(user.isOwner, 403, 'Только главный администратор');

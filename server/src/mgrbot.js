@@ -26,6 +26,11 @@ const amoGet = (p) => amoCall('GET', p);
 const amoPost = (p, b) => amoCall('POST', p, b);
 const amoPatch = (p, b) => amoCall('PATCH', p, b);
 export const amoReady = async () => Boolean(await amoCreds());
+// v144: проверка доступа к amoCRM с сервера (только чтение /account)
+export async function amoPing() {
+  if (!(await amoCreds())) return { ok: false, error: 'нет домена или токена' };
+  try { const a = await amoCall('GET', '/account'); return { ok: true, account: a?.name || '', id: a?.id || null }; } catch (e) { return { ok: false, error: e.message }; }
+}
 let crmDomain = '';
 import { sendMessage, escHtml, deleteMessage } from './tgbot.js';
 
