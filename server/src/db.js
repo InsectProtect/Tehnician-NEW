@@ -538,6 +538,7 @@ const MIGRATIONS = [
   // v136: задачи в amoCRM по рабочим спискам (помощник: план → «Создать»)
   "CREATE TABLE IF NOT EXISTS crm_task_plans (id TEXT PRIMARY KEY, by_tg TEXT NOT NULL, kind TEXT NOT NULL, items TEXT NOT NULL, per_day INTEGER NOT NULL DEFAULT 15, status TEXT NOT NULL DEFAULT 'new', result TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, decided_at TEXT)",
   // v139: пока у сервера нет ключа amoCRM — запросы Ирины к amoCRM в очередь, их выполняет Claude на компьютере владельца
+  "ALTER TABLE crm_task_plans ADD COLUMN opts TEXT NOT NULL DEFAULT '{}'",
   "CREATE TABLE IF NOT EXISTS amo_queue (id TEXT PRIMARY KEY, tg_id TEXT NOT NULL, chat_id TEXT NOT NULL, kind TEXT NOT NULL, args TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'new', answer TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, done_at TEXT)",
   "CREATE TABLE IF NOT EXISTS dispatch_plans (id TEXT PRIMARY KEY, day TEXT NOT NULL, by_tg TEXT NOT NULL, plan TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new', created_at TEXT NOT NULL, decided_by TEXT, decided_at TEXT)",
 ];

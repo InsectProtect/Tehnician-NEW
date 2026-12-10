@@ -514,6 +514,45 @@ export async function listCandidates(kind) {
 }
 
 /** Создаёт задачи по сохранённому списку: perDay в день, начиная с сегодня (после 15:00 — с завтра), без воскресений. */
+/** v140: просроченные открытые задачи (кроме уже назначенных excludeUser) — для передачи другому менеджеру. */
+export async function overdueTaskItems(excludeUser = null) {
+  const cr = await amoCreds();
+  if (!cr) throw new Error('amoCRM не подключена к серверу');
+  crmDomain = cr.domain;
+  const tasks = (await all(`/tasks?filter[is_completed]=0&filter[complete_till][to]=${nowSec() - 60}`, 'tasks', 10))
+    .filter((t) => !excludeUser || Number(t.responsible_user_id) !== Number(excludeUser))
+    .sort((a, b) => b.complete_till - a.complete_till);
+  const leads = await leadsByIds(tasks.filter((t) => t.entity_type === 'leads').map((t) => t.entity_id));
+  const contacts = await contactsByIds([...leads.values()].map(firstContact));
+  return tasks.map((t) => { const l = leads.get(t.entity_id); return {
+    task_id: t.id, lead_id: t.entity_type === 'leads' ? t.entity_id : null, name: cleanName(l?.name || ''), phone: phonesOf(contacts.get(firstContact(l)))[0] || '',
+    price: Number(l?.price) || 0, reason: `просрочено ${Math.max(1, Math.floor((nowSec() - t.complete_till) / DAY))} дн.`, text: String(t.text || '') }; });
+}
+/** Срок «ДД.ММ» / today / tomorrow → unix 18:00 по Кишинёву (по умолчанию — завтра). */
+export function dueAt(arg) {
+  const a = String(arg || '').toLowerCase();
+  const now = localParts(nowSec());
+  let d = dayStart(now.y, now.m, now.d);
+  const mm = a.match(/(\d{1,2})[./-](\d{1,2})/);
+  if (mm) { let y = now.y; if (Number(mm[2]) < now.m - 6) y += 1; d = dayStart(y, Number(mm[2]), Number(mm[1])); }
+  else if (!/today|сегодня/.test(a)) { const t = localParts(d + DAY + 3600); d = dayStart(t.y, t.m, t.d); }
+  return d + 18 * 3600;
+}
+export const fmtDue = (at) => fmtDate(at);
+/** Передать: существующие задачи (task_id) — сменить ответственного и срок; клиенты из списков — новые задачи на него. */
+export async function assignTasks(items, toUser, due, fromName = 'офиса') {
+  const patch = items.filter((c) => c.task_id).map((c) => ({ id: c.task_id, responsible_user_id: Number(toUser), complete_till: due,
+    text: `${String(c.text || '').startsWith('Передано') ? '' : `Передано от ${fromName}: `}${c.text || c.reason || 'Связаться'}` }));
+  const busy = await openTaskLeads();
+  const fresh = items.filter((c) => !c.task_id && c.lead_id && !busy.has(c.lead_id));
+  const post = fresh.map((c) => ({ entity_id: c.lead_id, entity_type: 'leads', task_type_id: 1, complete_till: due, responsible_user_id: Number(toUser),
+    text: `Передано от ${fromName}: ${c.reason}. ${c.price ? `≈${lei(c.price)}. ` : ''}${c.say ? `Что сказать: «${c.say}» ` : ''}${CLOSE_RULE}` }));
+  let moved = 0; let created = 0;
+  for (let i = 0; i < patch.length; i += 50) { const r = await amoPatch('/tasks', patch.slice(i, i + 50)); moved += (r?._embedded?.tasks || []).length; }
+  for (let i = 0; i < post.length; i += 50) { const r = await amoPost('/tasks', post.slice(i, i + 50)); created += (r?._embedded?.tasks || []).length; }
+  return { moved, created, skipped: items.filter((c) => !c.task_id).length - fresh.length };
+}
+
 export async function createListTasks(items, perDay = 15) {
   const p = localParts(nowSec());
   let day = p.hh < 15 ? dayStart(p.y, p.m, p.d) : dayStart(p.y, p.m, p.d) + DAY + 3600;
