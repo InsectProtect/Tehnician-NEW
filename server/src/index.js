@@ -2799,6 +2799,33 @@ async function assignTaskTo(t, u, user) {
   }
 }
 
+/**
+ * v148: «Поменять специалиста» из группы. Заявка переходит к другому технику:
+ * у прежнего — уведомление в боте удаляется (assignTaskTo) и приходит сообщение «передана»;
+ * в группе удаляются сообщение офиса и копия бота в теме прежнего техника, копия публикуется в теме нового
+ * (тема — по привязке topic_bindings в том же чате; нет темы — в ту же тему).
+ */
+async function swapTaskTech(t, u, who) {
+  const [old] = t.tech_tg_id ? await db.query('SELECT tg_id, name FROM users WHERE tg_id = $1', [t.tech_tg_id]) : [];
+  await assignTaskTo({ ...t, confirm_id: null }, { tg_id: String(u.tg_id), name: u.name }, who);
+  if (old) {
+    notifyTech(old.tg_id, `🔄 <b>Заявка № ${t.task_no} передана ${escHtml(u.name)}</b>\n${escHtml(t.company_name || 'Физлицо')} · ${escHtml(t.address || '')}\n\nОна убрана из ваших заявок.`, { kind: 'task_update', task_id: t.id });
+  }
+  if (t.chat_id && botEnabled) {
+    const binds = await topicBindings();
+    const key = Object.keys(binds).find((k) => k.split(':')[0] === String(t.chat_id) && String(binds[k]) === String(u.tg_id));
+    const thread = key ? key.split(':')[1] : (t.thread_id || '0');
+    const threadId = thread && thread !== '0' ? thread : null;
+    if (t.confirm_id) await deleteMessage(t.chat_id, t.confirm_id).catch(() => {});
+    if (t.message_id && String(t.message_id) !== String(t.confirm_id)) await deleteMessage(t.chat_id, t.message_id).catch(() => {});
+    const [nt] = await db.query('SELECT * FROM tasks WHERE id = $1', [t.id]);
+    const sent = await sendMessage(t.chat_id, `${taskSummary(nt, u.name)}\n\n🔄 Передана${old ? ` от ${escHtml(old.name)}` : ''} (${escHtml(who.name)})\n${taskStatusLine(nt)}`, { threadId, replyMarkup: nt.status === 'pending' ? { inline_keyboard: [[{ text: '✅ Подтвердить', callback_data: `tok:${t.id}` }, { text: '❌ Отменить', callback_data: `cancel:${t.id}` }]] } : taskKb(nt) }).catch((e) => { console.error('swap post:', e.message); return null; });
+    await db.query('UPDATE tasks SET thread_id = $1, confirm_id = $2, message_id = $3, updated_at = $4 WHERE id = $5',
+      [threadId, sent?.message_id ? String(sent.message_id) : null, sent?.message_id ? String(sent.message_id) : null, now(), t.id]);
+  }
+  await audit(who, 'Заявка передана другому специалисту', `№ ${t.task_no}`, `${old?.name || '—'} → ${u.name}`);
+}
+
 // Перед обработкой: «Позвонил клиенту» / «Звонок не требуется» и «Еду к клиенту»
 route('POST', '/api/tasks/:id/progress', async ({ params, body, user }) => {
   const [t] = await db.query('SELECT * FROM tasks WHERE id = $1', [params.id]);
@@ -7105,6 +7132,7 @@ function taskKb(t) {
   return { inline_keyboard: [
     [{ text: `${ct === 'person' ? '✅ ' : ''}👤 Физлицо`, callback_data: `ctype:p:${t.id}` }, { text: `${ct === 'company' ? '✅ ' : ''}🏢 Юрлицо`, callback_data: `ctype:c:${t.id}` }],
     [{ text: '✏️ Исправить', callback_data: `tedit:${t.id}` }, { text: '💬 Комментарий', callback_data: `tcom:${t.id}` }],
+    [{ text: '🔄 Поменять специалиста', callback_data: `tswap:${t.id}` }],
     [{ text: '❌ Отменить', callback_data: `cancel:${t.id}` }],
   ] };
 }
@@ -7457,6 +7485,37 @@ async function handleCallback(q) {
     if (!t) return answerCallback(q.id, 'Заявка не найдена');
     await askInGroup(t, 'comment', `💬 <b>Комментарий к заявке № ${t.task_no}</b> — напишите его ответом на это сообщение. Он уйдёт технику и сохранится в заявке.`, 'Комментарий к заказу');
     return answerCallback(q.id, 'Напишите комментарий ответом на сообщение бота');
+  }
+  // v148: «🔄 Поменять специалиста» — выбор техника прямо в группе (только офис)
+  if (data.startsWith('tswap:') || data.startsWith('tswp:') || data.startsWith('tswb:')) {
+    const [who] = await db.query("SELECT tg_id AS id, name, role FROM users WHERE tg_id = $1 AND status = 'active'", [String(q.from?.id)]);
+    if (!who || !['admin', 'manager'].includes(who.role)) return answerCallback(q.id, 'Менять специалиста может только офис');
+    const [, id, tg] = data.split(':');
+    const [t] = await db.query('SELECT * FROM tasks WHERE id = $1', [id]);
+    if (!t) return answerCallback(q.id, 'Заявка не найдена');
+    const msgId = q.message?.message_id;
+    if (data.startsWith('tswb:')) {
+      if (msgId) tgCall('editMessageReplyMarkup', { chat_id: chatId, message_id: msgId, reply_markup: taskKb(t) }).catch(() => {});
+      return answerCallback(q.id);
+    }
+    if (t.status === 'open') return answerCallback(q.id, 'Заявка ждёт, кто заберёт, — специалиста ещё нет');
+    if (!['new', 'pending'].includes(t.status) && !(t.status === 'in_progress' && !t.visit_id)) return answerCallback(q.id, t.visit_id ? 'Выезд уже начат — поменять нельзя' : 'Заявка уже закрыта');
+    if (data.startsWith('tswap:')) {
+      const staff = await db.query("SELECT tg_id, name FROM users WHERE status = 'active' AND role IN ('tech', 'specialist') ORDER BY name");
+      const list = staff.filter((u) => String(u.tg_id) !== String(t.tech_tg_id));
+      if (!list.length) return answerCallback(q.id, 'Некого выбрать');
+      const rows = [];
+      for (let i = 0; i < list.length; i += 2) rows.push(list.slice(i, i + 2).map((u) => ({ text: `👷 ${u.name}`.slice(0, 40), callback_data: `tswp:${t.id}:${u.tg_id}` })));
+      rows.push([{ text: '↩️ Назад', callback_data: `tswb:${t.id}` }]);
+      if (msgId) await tgCall('editMessageReplyMarkup', { chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: rows } }).catch(() => {});
+      return answerCallback(q.id, 'Кому передать заявку?');
+    }
+    const [u] = await db.query("SELECT * FROM users WHERE tg_id = $1 AND status = 'active'", [tg]);
+    if (!u) return answerCallback(q.id, 'Сотрудник не найден');
+    if (String(u.tg_id) === String(t.tech_tg_id)) return answerCallback(q.id, 'Заявка уже у него');
+    answerCallback(q.id, `Передаю ${u.name}…`).catch(() => {});
+    await swapTaskTech(t, u, who);
+    return;
   }
   if (data.startsWith('cancel:')) {
     const [t] = await db.query('SELECT * FROM tasks WHERE id = $1', [data.slice(7)]);
