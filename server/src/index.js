@@ -4816,12 +4816,12 @@ route('POST', '/api/labels', async ({ body, user }) => {
 });
 
 // ---------- Сообщения сотрудникам от имени бота (v122) ----------
-// Владелец (и Claude по его поручению, из веб-версии с токеном приложения) пишет админам/менеджерам через бота:
+// Владелец (и Claude по его поручению, из веб-версии с токеном приложения) пишет сотрудникам через бота (v130: любой активный сотрудник):
 // планы дня, итоги, недельные отчёты. Только активным admin/manager, текст без HTML, не больше 30 сообщений в час.
 const botMsgLog = [];
 route('GET', '/api/admin/bot-recipients', async ({ user }) => {
   must(user.isOwner, 403, 'Только главный администратор');
-  const rows = await db.query("SELECT tg_id, name, role, bot_blocked_at FROM users WHERE status = 'active' AND role IN ('admin', 'manager') ORDER BY name");
+  const rows = await db.query("SELECT tg_id, name, role, bot_blocked_at FROM users WHERE status = 'active' AND role IN ('admin', 'manager', 'specialist', 'tech') ORDER BY name");
   return { items: rows.map((r) => ({ tg_id: r.tg_id, name: r.name, role: r.role, bot_ok: !r.bot_blocked_at })) };
 }, { access: 'admin', pin: false });
 
@@ -4837,8 +4837,8 @@ route('POST', '/api/admin/bot-message', async ({ user, body }) => {
   must(!buf || buf.length <= 1.5 * 1024 * 1024, 400, 'Картинка больше 1.5 МБ');
   must(to && (text || buf), 400, 'Нужны to (tg_id) и text или image');
   must(text.length <= (buf ? 1000 : 3800), 400, buf ? 'Подпись к картинке — до 1000 символов' : 'Слишком длинный текст (больше 3800 символов) — разбейте на части');
-  const [u] = await db.query("SELECT tg_id, name, role FROM users WHERE tg_id = $1 AND status = 'active' AND role IN ('admin', 'manager')", [to]);
-  must(u, 404, 'Получатель — только активный администратор или менеджер приложения');
+  const [u] = await db.query("SELECT tg_id, name, role FROM users WHERE tg_id = $1 AND status = 'active' AND role IN ('admin', 'manager', 'specialist', 'tech')", [to]);
+  must(u, 404, 'Получатель — только активный сотрудник приложения');
   const hour = Date.now() - 3600e3;
   while (botMsgLog.length && botMsgLog[0] < hour) botMsgLog.shift();
   must(botMsgLog.length < 30, 429, 'Не больше 30 сообщений в час');
