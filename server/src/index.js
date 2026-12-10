@@ -7839,6 +7839,12 @@ function serveStatic(req, res, pathname) {
   const safe = path.normalize(decodeURIComponent(pathname)).replace(/^(\.\.[/\\])+/, '');
   let file = path.join(WEB_DIST, safe);
   if (!file.startsWith(WEB_DIST)) return sendText(res, 403, 'Forbidden');
+  // v151: несуществующий файл из /assets/ (старый/новый хеш во время деплоя) — 404 без кэша.
+  // Раньше отдавался index.html с «immutable» на год — телефон запоминал HTML вместо JS → белый экран.
+  if (safe.startsWith('/assets/') && !fs.existsSync(file)) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    return res.end('Not found');
+  }
   if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(WEB_DIST, 'index.html'); // SPA
   if (!fs.existsSync(file)) return sendText(res, 404, 'Фронтенд не собран: выполните npm run build');
   const ext = path.extname(file);

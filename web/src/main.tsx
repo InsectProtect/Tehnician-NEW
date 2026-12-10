@@ -25,3 +25,5 @@ createRoot(document.getElementById('root')!).render(
     </ErrorBoundary>
   </StrictMode>,
 );
+// v151: приложение загрузилось — сбрасываем флаг защиты от «белого экрана» (index.html)
+try { sessionStorage.removeItem('ip_reload'); } catch { /* нет хранилища */ }

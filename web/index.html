@@ -15,6 +15,21 @@
   </head>
   <body>
     <div id="root"></div>
+    <script>
+      // v151: защита от «белого экрана» — если приложение не отрисовалось за 7 с,
+      // один раз перекачиваем файлы /assets мимо кэша и перезагружаем; второй раз — кнопка «Обновить».
+      setTimeout(function () {
+        var root = document.getElementById('root');
+        if (!root || root.childNodes.length) return;
+        var urls = [].slice.call(document.querySelectorAll('script[src^="/assets/"],link[href^="/assets/"]')).map(function (e) { return e.src || e.href; });
+        var tried = false; try { tried = sessionStorage.getItem('ip_reload') === '1'; sessionStorage.setItem('ip_reload', '1'); } catch (e) {}
+        if (!tried && window.fetch) {
+          Promise.all(urls.map(function (u) { return fetch(u, { cache: 'reload' }).catch(function () {}); })).then(function () { location.reload(); });
+          return;
+        }
+        root.innerHTML = '<div style="font:16px -apple-system,system-ui,sans-serif;padding:40px 24px;text-align:center;color:#888">Приложение не загрузилось.<br><br><button onclick="try{sessionStorage.removeItem(\'ip_reload\')}catch(e){};location.reload()" style="font:600 16px -apple-system,system-ui,sans-serif;padding:12px 24px;border:0;border-radius:12px;background:#0066CC;color:#fff">Обновить</button></div>';
+      }, 7000);
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
