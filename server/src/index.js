@@ -4879,6 +4879,10 @@ route('GET', '/api/admin/amo-queue', async ({ user }) => {
   must(user.isOwner, 403, 'Только главный администратор');
   return { items: await assistant.queueList() };
 }, { access: 'admin', pin: false });
+route('GET', '/api/admin/day-data', async ({ user, query }) => {
+  must(user.isOwner, 403, 'Только главный администратор');
+  return { text: await assistant.dayData(String(query?.date || 'today')) };
+}, { access: 'admin', pin: false });
 route('POST', '/api/admin/amo-queue/:id/answer', async ({ user, params, body }) => {
   must(user.isOwner, 403, 'Только главный администратор');
   const r = await assistant.queueAnswer(params.id, body || {});

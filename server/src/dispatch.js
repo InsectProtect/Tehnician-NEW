@@ -201,6 +201,13 @@ export function solve(rows, techs, { dur, start, night }) {
   return { assign: bestAssign, free, fixed, noTime, unplaced, per: best?.per || {} };
 }
 
+/** v142: строки таблицы «Ip 2026» на дату (для сверки «что на завтра»). */
+export async function sheetDayRows(arg) {
+  const day = parseDay(arg);
+  const rows = await dayRows(day, DEFAULT_TECHS);
+  return { day: day.key, rows: rows.map((r) => ({ time: r.time != null ? `${pad(Math.floor(r.time / 60))}:${pad(r.time % 60)}` : (r.timeRaw || 'без времени'), text: r.text, phone: r.phone, pests: r.pests, tech: r.tech ? DEFAULT_TECHS.find((t) => t.key === r.tech).name : '' })) };
+}
+
 export function initDispatch({ db, getSetting, audit, isAllowed }) {
   const techs = DEFAULT_TECHS;
 

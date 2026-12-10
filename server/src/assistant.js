@@ -5,6 +5,7 @@
 // v132: отвечает только ASSISTANT_USERS (Ирина + владелец), жёсткие правила в system, проверка телефонов в ответе (verify).
 import crypto from 'node:crypto';
 import { sendMessage, editMessage, escHtml, tgCall, answerCallback } from './tgbot.js';
+import { sheetDayRows } from './dispatch.js';
 import { amoToolText, listCandidates, createListTasks, amoReady, overdueTaskItems, dueAt, fmtDue, assignTasks } from './mgrbot.js';
 
 const KEY = () => process.env.ANTHROPIC_API_KEY || '';
@@ -35,6 +36,7 @@ const TOOLS = [
   { name: 'dispatch_plan', description: 'Распределить выезды дня из таблицы «Ip 2026» между техниками Раду и Артёмом (оптимальные маршруты, время не меняется, кто работал ночью — попозже). Сам отправляет план отдельным сообщением с кнопкой «Применить». date: "today", "tomorrow" или "ДД.ММ".', input_schema: { type: 'object', properties: { date: { type: 'string' } } } },
   { name: 'crm_make_tasks', description: 'Поставить в amoCRM задачи «Связаться» по рабочему списку, чтобы менеджер видела их в amoCRM. kind: warm (тёплые: договоры ±30 дней + повторная обработка), repeat (повторная обработка), contracts (договоры), new (новые обращения без ответа). limit — сколько клиентов (по умолчанию все, максимум 60), per_day — сколько задач в день (по умолчанию 15). Только клиенты без открытых задач. Сам отправляет план с кнопкой «✅ Создать задачи» — задачи создаются только после нажатия.', input_schema: { type: 'object', properties: { kind: { type: 'string', enum: ['warm', 'repeat', 'contracts', 'new'] }, limit: { type: 'number' }, per_day: { type: 'number' } }, required: ['kind'] } },
   { name: 'crm_assign', description: `Передать задачи второму менеджеру (${Object.values(ASSIGNEES).map((a) => a.name).join(', ')}) в amoCRM со сроком. what: overdue (просроченные задачи — переназначить на него), warm / repeat / contracts / new (клиенты из списка — создать ему задачи «Связаться»). to — имя («Саша»). due — срок «ДД.ММ», "today" или "tomorrow" (по умолчанию завтра 18:00). limit — сколько (по умолчанию все, до 60). Сам отправляет план с кнопкой «✅ Передать»; передаётся только после нажатия, Саше придёт уведомление в бот.`, input_schema: { type: 'object', properties: { to: { type: 'string' }, what: { type: 'string', enum: ['overdue', 'warm', 'repeat', 'contracts', 'new'] }, due: { type: 'string' }, limit: { type: 'number' } }, required: ['to', 'what'] } },
+  { name: 'day_overview', description: 'ГЛАВНЫЙ инструмент для любых вопросов «что на завтра / на дату / есть ли задачи, выезды, заявки на день»: сверяет ВСЕ источники — таблицу выездов «Ip 2026», заявки техникам в приложении и задачи в amoCRM — и показывает расхождения. date: "today", "tomorrow" или "ДД.ММ".', input_schema: { type: 'object', properties: { date: { type: 'string' } } } },
   { name: 'app_tasks', description: 'Заявки (выезды) техникам в приложении на день: время, техник, клиент, адрес, вредители, статус. date: "today", "tomorrow" или "ДД.ММ".', input_schema: { type: 'object', properties: { date: { type: 'string' } } } },
 ];
 
@@ -144,9 +146,49 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
     ].filter(Boolean).join(' · ')).join('\n');
   }
 
+  /** v142: сверка дня — таблица Ip 2026 + приложение (+ amoCRM, если подключена). */
+  const last8 = (p) => String(p || '').replace(/\D/g, '').slice(-8);
+  async function dayData(date) {
+    const r = dayRange(date);
+    const app = await db.query(
+      `SELECT t.task_no, t.planned_at, t.has_time, t.company_name, t.address, t.phone, t.status, u.name AS tech
+       FROM tasks t LEFT JOIN users u ON u.tg_id = t.tech_tg_id
+       WHERE t.planned_at >= $1 AND t.planned_at < $2 AND t.status NOT IN ('cancelled', 'rejected') ORDER BY t.planned_at`, [r.from, r.to]).catch(() => []);
+    let sheet = { rows: [], error: '' };
+    try { sheet = { ...(await sheetDayRows(date)), error: '' }; } catch (e) { sheet = { rows: [], error: e.message }; }
+    const time = (iso) => new Intl.DateTimeFormat('ru-RU', { timeZone: TZ, hour: '2-digit', minute: '2-digit' }).format(new Date(iso));
+    const appPh = new Set(app.map((t) => last8(t.phone)).filter((x) => x.length === 8));
+    const sheetPh = new Set(sheet.rows.map((x) => last8(x.phone)).filter((x) => x.length === 8));
+    const L = [`СВЕРКА НА ${r.label}`, '',
+      `1) Таблица «Ip 2026»: ${sheet.error ? `не открылась (${sheet.error})` : `${sheet.rows.length} выезд(ов)`}`,
+      ...sheet.rows.map((x) => `• ${x.time} — ${x.text}${x.phone ? ` — ${x.phone}` : ''}${x.pests ? ` — ${x.pests}` : ''}${x.tech ? ` — ${x.tech}` : ' — техник не указан'}`),
+      '', `2) Заявки техникам в приложении: ${app.length}`,
+      ...app.map((t) => `• №${t.task_no} ${Number(t.has_time) ? time(t.planned_at) : 'без времени'} — ${t.tech || '—'} — ${t.company_name || t.address || ''}${t.phone ? ` — ${t.phone}` : ''} — ${t.status}`)];
+    const notInApp = sheet.rows.filter((x) => last8(x.phone).length === 8 && !appPh.has(last8(x.phone)));
+    const notInSheet = app.filter((t) => last8(t.phone).length === 8 && !sheetPh.has(last8(t.phone)));
+    const noTech = sheet.rows.filter((x) => !x.tech);
+    L.push('', 'Расхождения:');
+    if (notInApp.length) L.push(`• В таблице есть, а заявки техникам нет (${notInApp.length}): ${notInApp.map((x) => `${x.time} ${x.text}`).join('; ')}`);
+    if (notInSheet.length) L.push(`• Заявка в приложении есть, а в таблице нет (${notInSheet.length}): ${notInSheet.map((t) => `№${t.task_no} ${t.company_name || t.address}`).join('; ')}`);
+    if (noTech.length) L.push(`• В таблице без техника (${noTech.length}) — можно распределить: «распредели выезды на ${r.label}»`);
+    if (!notInApp.length && !notInSheet.length && !noTech.length) L.push('• нет');
+    return L.join('\n');
+  }
+  async function dayOverview(date) {
+    const base = await dayData(date);
+    const amo = await amoToolText('crm_tasks', { date: date || 'today' });
+    return `${base}\n\n3) Задачи менеджеров в amoCRM:\n${amo}`;
+  }
+
   async function runTool(name, input, role, ctx = {}) {
     try {
       if (name === 'app_tasks') return await appTasks(input?.date);
+      if (name === 'day_overview') {
+        if (await amoReady()) return await dayOverview(input?.date);
+        if (!ctx.chatId) return await dayData(input?.date);
+        const qid = await enqueue(ctx.tg, ctx.chatId, 'day_overview', input || {});
+        return `Сверка по таблице «Ip 2026», приложению и amoCRM поставлена в очередь № ${qid} (amoCRM у сервера пока без прямого доступа) — полный ответ придёт отдельным сообщением ${QUEUE_ETA}. Скажи это одной строкой и НЕ давай ответ сейчас, не перечисляй данные.`;
+      }
       if (name.startsWith('crm_') && !(await amoReady())) {
         if (!ctx.chatId) return 'amoCRM сейчас недоступна.';
         if (name === 'crm_assign' && !findAssignee(input?.to)) return `Не знаю такого сотрудника. Передать можно: ${Object.values(ASSIGNEES).map((a) => a.name).join(', ')}.`;
@@ -387,6 +429,7 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
         ? '11. Массовые действия (сразу по многим клиентам/сделкам/задачам) решает только администратор — ты сейчас говоришь с ним; но и ему ты их не выполняешь, а описываешь, что получится, и советуешь сделать через Claude в приложении Claude или в amoCRM.'
         : '11. МАССОВЫЕ ДЕЙСТВИЯ — ТОЛЬКО АДМИНИСТРАТОР (исключения: 1) распределение выездов дня по Раду и Артёму — инструмент dispatch_plan, он только предлагает план с кнопкой «Применить»; 2) рабочие списки для звонков — тёплые клиенты, повторная обработка, истекающие/просроченные договоры, просроченные задачи, задачи на день — Ирине можно выдавать ЦЕЛИКОМ, это её работа; 3) задачи «Связаться» по этим спискам — только через crm_make_tasks с кнопкой подтверждения; 4) передача задач второму менеджеру — только через crm_assign с кнопкой «Передать»). Если просят что-то сразу по многим клиентам, сделкам или задачам (больше 5): закрыть/перенести/удалить сделки или задачи, сменить ответственного, перевести этап, массово «отказ», рассылка клиентам, выгрузка всей клиентской базы «для отправки кому-то» — не помогай это сделать и не давай инструкций, как сделать это массово. Ответь: «Массовые действия делает только администратор — напиши АД», и предложи разобрать клиентов по одному.',
       '',
+      'Вопросы «есть ли задачи / выезды / заявки на завтра (на дату, на сегодня)» — ВСЕГДА вызывай day_overview: он сверяет таблицу «Ip 2026», приложение и amoCRM. Не отвечай по одному источнику. Отвечай только после сверки: сколько и что запланировано, кто едет, и отдельно — расхождения между источниками.',
       'Передача: «перекинь/передай Саше просроченные (или тёплых, договоры…), срок до пятницы» — вызови crm_assign (to, what, due в формате ДД.ММ — посчитай дату сам от сегодняшней). Это разрешено Ирине.',
       'Задачи: если просят «сделай/поставь мне задачи по списку» (тёплые, договоры, повторная обработка, новые) — вызови crm_make_tasks с нужным kind.',
       'Распределение: если просят «распредели задачи/выезды ребятам» — вызови dispatch_plan (дата из просьбы, по умолчанию сегодня; «на завтра» — tomorrow). Время выездов не меняется никогда.',
@@ -461,5 +504,5 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
     return true;
   }
 
-  return { handle, onCallback, journalMarkdown, dailyReport, queueList, queueAnswer };
+  return { handle, onCallback, journalMarkdown, dailyReport, queueList, queueAnswer, dayData };
 }
