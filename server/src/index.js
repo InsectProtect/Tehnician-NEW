@@ -39,7 +39,8 @@ import { editMessage, answerCallback, deleteMessage } from './tgbot.js';
 import { storageOn, uploadMaxBytes, objectKey, headObject, getObject, deleteObject, objectUrl, presign } from './storage.js';
 import { buildRecommendations, PESTS_BY_PROCEDURE } from './recs.js';
 import { handleMgrCommand, initMgrWatch, watchTest, watchTestCleanup } from './mgrbot.js';
-import { initAssistant } from './assistant.js';
+import { initAssistant, assistantAllowed } from './assistant.js';
+import { initDispatch } from './dispatch.js';
 import { botEnabled, sendMessage, sendPhotos, discoverChats, escHtml, setWebhook, webhookSecret, chatTitle } from './tgbot.js';
 import { visitReportHtml } from './pages.js';
 import { importClients, searchLocalClients, getLocalClient, createClient } from './clients.js';
@@ -4969,7 +4970,8 @@ async function xpTotal(tgId) { return Number((await db.query('SELECT COALESCE(SU
 const sales = initSales({ db, route, must, str, uid, now, getSetting, setSetting, audit, awardXp, xpTotal, levelOf, publicBase, TZN, notifyTech, taskSummary, pointsConfig });
 // ежедневный обход amoCRM: задачи «Связаться» + сообщение менеджеру от бота (mgrbot.js, v123)
 const mgrWatch = initMgrWatch({ db, getSetting, setSetting });
-const assistant = initAssistant({ db, audit });
+const dispatch = initDispatch({ db, getSetting, audit, isAllowed: assistantAllowed });
+const assistant = initAssistant({ db, audit, dispatch });
 // «Мой авто»: машина, заправки, ТО, фотопроверки с ИИ — server/src/car.js
 const car = initCar({ db, route, must, str, uid, now, getSetting, setSetting, audit, awardXp, publicBase, TZN, addNotification });
 /** Всё о выполненном выезде для CRM: текст для примечания + данные клиента, станции, замечания с фото, ссылки на PDF. */
@@ -5742,6 +5744,14 @@ async function handleUpdate(u) {
     await sendMessage(c.id, '⏳ Смотрю, кого не упустить…');
     mgrWatch.preview(c.id).catch((e) => { console.error('obhod', e); sendMessage(c.id, '⚠️ Не получилось получить данные из amoCRM.').catch(() => {}); });
     log('команда /obhod');
+    return;
+  }
+  // v134: /raspredeli [дд.мм|завтра] — распределить выезды дня из таблицы по Раду и Артёму (Ирина и владелец)
+  if (c.type === 'private' && (cmd === '/raspredeli' || cmd === '/распредели') && assistantAllowed(m.from?.id)) {
+    await sendMessage(c.id, '⏳ Смотрю таблицу и карту, считаю маршруты…');
+    dispatch.sendPlan(c.id, text.split(/\s+/).slice(1).join(' '), String(m.from.id))
+      .catch((e) => { console.error('dispatch', e); sendMessage(c.id, `⚠️ Не получилось: ${escHtml(e.message)}`).catch(() => {}); });
+    log('команда /raspredeli');
     return;
   }
   if (c.type === 'private' && cmd.startsWith('/')
@@ -7106,6 +7116,7 @@ async function handleCallback(q) {
     return answerCallback(q.id, r.text);
   }
   if (await car.handleCallback(q)) return;
+  if (await dispatch.onCallback(q)) return;
   if (data.startsWith('anok:') || data.startsWith('anno:')) {
     if (!(await isAdminTg(q.from?.id))) return answerCallback(q.id, 'Только администратор');
     const [v] = await db.query('SELECT * FROM visits WHERE id = $1', [data.slice(5)]);

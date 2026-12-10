@@ -534,6 +534,8 @@ const MIGRATIONS = [
   // v131: помощник Claude в личке бота — история диалога (последние реплики)
   "CREATE TABLE IF NOT EXISTS bot_chat (id TEXT PRIMARY KEY, tg_id TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL)",
   'CREATE INDEX IF NOT EXISTS bot_chat_user_idx ON bot_chat (tg_id, created_at)',
+  // v134: распределение выездов из таблицы по техникам (план → «Применить»)
+  "CREATE TABLE IF NOT EXISTS dispatch_plans (id TEXT PRIMARY KEY, day TEXT NOT NULL, by_tg TEXT NOT NULL, plan TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new', created_at TEXT NOT NULL, decided_by TEXT, decided_at TEXT)",
 ];
 
 async function migrate(run) {

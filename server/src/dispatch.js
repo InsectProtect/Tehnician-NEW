@@ -1,0 +1,309 @@
+// ====================================================================================================
+// РАСПРЕДЕЛЕНИЕ ВЫЕЗДОВ ПО ТЕХНИКАМ (v134). Ирина пишет боту «распредели задачи ребятам» (или /raspredeli [дд.мм]).
+// Бот берёт строки дня из таблицы «Ip 2026» (Google, лист месяца по-румынски), находит адреса на карте (map.md, если
+// задан MAPMD_TOKEN, иначе OpenStreetMap) и раскладывает выезды между Раду и Артёмом так, чтобы ездить меньше.
+// ВРЕМЯ ВЫЕЗДА НЕ МЕНЯЕТСЯ. Уже подписанные в таблице строки («… Radu», «… Artiom») остаются за ними. Кто работал ночью
+// (акт в приложении закрыт после 21:00 вчера или до 6:00 сегодня, или вчера в таблице выезд после 21:00) — ставится
+// на выезды попозже (после NIGHT_REST, по умолчанию 12:00), если это возможно. Если в одно время выездов больше,
+// чем людей, — такой выезд помечается «нет свободного», время не трогаем.
+// Ничего не применяется само: план → кнопка «✅ Применить» (Ирина или владелец) → каждому технику его маршрут в
+// личку от бота; Ирине — список, кого вписать в таблицу. Таблицу бот не меняет (нет доступа на запись).
+// ====================================================================================================
+import crypto from 'node:crypto';
+import { sendMessage, editMessage, escHtml, answerCallback } from './tgbot.js';
+import { distKm } from './geoassign.js';
+import { forwardGeocode } from './geo.js';
+
+const SHEET_ID = process.env.DISPATCH_SHEET_ID || '1mRULgWzpGTFIGme3vqaKQvhFKZ2JcipaoLVdv8ASJtU';
+const TZ = process.env.TZ_DISPLAY || 'Europe/Chisinau';
+const NIGHT_REST = Number(process.env.DISPATCH_NIGHT_REST_HOUR || 12);
+const SPEED = 30; // км/ч по городу — для оценки дороги
+const RO_MONTHS = ['Ianuarie', 'Februarie', 'Martie', 'Aprilie', 'Mai', 'Iunie', 'Iulie', 'August', 'Septembrie', 'Octombrie', 'Noiembrie', 'Decembrie'];
+export const DEFAULT_TECHS = [
+  { key: 'radu', name: 'Раду', sheet: 'Radu', tg: '8268252360', re: /(^|[^\p{L}])(radu|раду)(?![\p{L}])/iu },
+  { key: 'artiom', name: 'Артём', sheet: 'Artiom', tg: '7149937806', re: /(^|[^\p{L}])(artiom|artiomi|artem|артём|артем)(?![\p{L}])/iu },
+];
+
+const pad = (n) => String(n).padStart(2, '0');
+function localParts(d = new Date()) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(d).map((x) => [x.type, x.value]));
+  return { y: Number(p.year), m: Number(p.month), d: Number(p.day), h: Number(p.hour), mi: Number(p.minute) };
+}
+/** UTC Date для местного времени Кишинёва */
+function zoned(y, m, d, h = 0, mi = 0) {
+  const guess = Date.UTC(y, m - 1, d, h, mi);
+  const off = new Date(new Date(guess).toLocaleString('en-US', { timeZone: TZ })) - new Date(new Date(guess).toLocaleString('en-US', { timeZone: 'UTC' }));
+  return new Date(guess - off);
+}
+export function parseDay(arg) {
+  const now = localParts();
+  const a = String(arg || '').toLowerCase();
+  let { y, m, d } = now;
+  if (/завтра|tomorrow|mâine|maine/.test(a)) { const t = new Date(Date.UTC(y, m - 1, d + 1)); y = t.getUTCFullYear(); m = t.getUTCMonth() + 1; d = t.getUTCDate(); }
+  else {
+    const mm = a.match(/(\d{1,2})[./-](\d{1,2})/);
+    if (mm) { d = Number(mm[1]); m = Number(mm[2]); if (m < now.m - 6) y += 1; }
+  }
+  return { y, m, d, key: `${pad(d)}.${pad(m)}.${y}` };
+}
+
+// ---------- таблица ----------
+function parseCsv(text) {
+  const rows = []; let row = []; let cell = ''; let q = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if (q) { if (c === '"' && text[i + 1] === '"') { cell += '"'; i += 1; } else if (c === '"') q = false; else cell += c; }
+    else if (c === '"') q = true;
+    else if (c === ',') { row.push(cell); cell = ''; }
+    else if (c === '\n') { row.push(cell); rows.push(row); row = []; cell = ''; }
+    else if (c !== '\r') cell += c;
+  }
+  if (cell || row.length) { row.push(cell); rows.push(row); }
+  return rows;
+}
+async function sheetRows(month) {
+  const name = RO_MONTHS[month - 1];
+  for (const n of [name, `${name} `]) {
+    const r = await fetch(`https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(n)}`, { signal: AbortSignal.timeout(15000) });
+    if (!r.ok) continue;
+    const t = await r.text();
+    if (t.startsWith('<')) continue;
+    return parseCsv(t);
+  }
+  throw new Error(`Не открылся лист «${name}» таблицы`);
+}
+function timeOf(s) {
+  const m = String(s || '').match(/(\d{1,2})[:.](\d{2})/) || String(s || '').match(/^\s*(\d{1,2})\s*$/);
+  return m ? Number(m[1]) * 60 + Number(m[2] || 0) : null;
+}
+const hhmm = (min) => `${pad(Math.floor(min / 60))}:${pad(min % 60)}`;
+
+function cleanAddress(text, techs) {
+  let s = String(text || '');
+  for (const t of techs) s = s.replace(new RegExp(t.re.source, 'giu'), ' ');
+  return s.replace(/\(.*?\)/g, ' ').replace(/DEZ\.?\s*DER\.?/gi, ' ').replace(/\s+/g, ' ').replace(/^[\s,.-]+|[\s,.-]+$/g, '').trim();
+}
+
+/** Строки дня: [{row, time, text, address, phone, pests, tech(key|null)}] */
+async function dayRows(day, techs) {
+  const rows = await sheetRows(day.m);
+  const out = [];
+  rows.forEach((r, i) => {
+    if (String(r[0] || '').trim() !== day.key) return;
+    const text = String(r[2] || '').trim();
+    if (!text) return;
+    const tech = techs.find((t) => t.re.test(text));
+    out.push({ row: i + 1, time: timeOf(r[1]), timeRaw: String(r[1] || ''), text, address: cleanAddress(text, techs), phone: String(r[3] || '').trim(), pests: String(r[4] || '').trim(), tech: tech?.key || null });
+  });
+  return out;
+}
+
+// ---------- геокодер: map.md (если есть токен), иначе OSM ----------
+const geoCache = new Map();
+async function viaMapMd(q) {
+  const token = process.env.MAPMD_TOKEN;
+  if (!token) return null;
+  const url = `${process.env.MAPMD_SEARCH_URL || 'https://map.md/api/companies/webmap/search'}?q=${encodeURIComponent(q)}`;
+  const r = await fetch(url, { headers: { Authorization: `Basic ${Buffer.from(`${token}:`).toString('base64')}`, Accept: 'application/json' }, signal: AbortSignal.timeout(8000) });
+  if (!r.ok) throw new Error(`map.md ${r.status}`);
+  const j = await r.json();
+  // ответ map.md может отличаться: ищем первую пару координат в любом виде
+  const find = (o, depth = 0) => {
+    if (!o || typeof o !== 'object' || depth > 6) return null;
+    const lat = Number(o.lat ?? o.latitude ?? o.centroid?.lat ?? o.point?.lat);
+    const lon = Number(o.lon ?? o.lng ?? o.longitude ?? o.centroid?.lon ?? o.point?.lon);
+    if (Number.isFinite(lat) && Number.isFinite(lon) && lat > 45 && lat < 49 && lon > 26 && lon < 31) return { lat, lon };
+    for (const v of Array.isArray(o) ? o : Object.values(o)) { const f = find(v, depth + 1); if (f) return f; }
+    return null;
+  };
+  return find(j);
+}
+async function geocode(address) {
+  const key = address.toLowerCase();
+  if (geoCache.has(key)) return geoCache.get(key);
+  let p = null; let src = '';
+  try { p = await viaMapMd(address); if (p) src = 'map.md'; } catch (e) { console.error('dispatch map.md:', e.message); }
+  if (!p) { try { p = await forwardGeocode(address); if (p) src = 'osm'; } catch (e) { console.error('dispatch osm:', e.message); } }
+  const res = p ? { ...p, src } : null;
+  geoCache.set(key, res);
+  return res;
+}
+
+// ---------- расчёт ----------
+function scheduleCost(items, dur, start) {
+  // items — выезды одного техника, по времени. Возвращает {ok, km, lateMin}
+  let km = 0; let prev = start; let prevEnd = null;
+  for (const it of items) {
+    if (it.time == null) continue;
+    if (prevEnd != null) {
+      const leg = prev && it.geo ? distKm(prev, it.geo) : 0;
+      const travel = Math.round((leg / SPEED) * 60);
+      if (prevEnd + travel > it.time + 15) return { ok: false }; // до 15 мин опоздания допустимо
+      km += leg;
+    } else if (prev && it.geo) km += distKm(prev, it.geo);
+    prevEnd = it.time + dur;
+    if (it.geo) prev = it.geo;
+  }
+  return { ok: true, km };
+}
+
+export function solve(rows, techs, { dur, start, night }) {
+  const fixed = rows.filter((r) => r.tech && r.time != null);
+  const free = rows.filter((r) => !r.tech && r.time != null);
+  const noTime = rows.filter((r) => r.time == null);
+  const evalAssign = (assign) => {
+    let total = 0;
+    const per = {};
+    for (const t of techs) {
+      const items = [...fixed.filter((r) => r.tech === t.key), ...free.filter((r, i) => assign[i] === t.key)].sort((a, b) => a.time - b.time);
+      const c = scheduleCost(items, dur, start);
+      if (!c.ok) return null;
+      let pen = 0;
+      if (night.has(t.key)) pen += items.filter((r) => r.time < NIGHT_REST * 60).length * 1000;
+      per[t.key] = { items, km: c.km };
+      total += c.km + pen;
+    }
+    const counts = techs.map((t) => per[t.key].items.length);
+    total += (Math.max(...counts) - Math.min(...counts)) * 3; // небольшой перекос по количеству — тоже минус
+    return { total, per };
+  };
+  const n = free.length;
+  let best = null; let bestAssign = null;
+  // полный перебор: каждый выезд — одному из техников или «нет свободного» (штраф 5000, чтобы ставить всех, кого можно)
+  const opts = [...techs.map((t) => t.key), '__none'];
+  const k = opts.length;
+  if (k ** n <= 200000) {
+    for (let code = 0; code < k ** n; code += 1) {
+      const assign = []; let c = code; let none = 0;
+      for (let i = 0; i < n; i += 1) { const o = opts[c % k]; assign.push(o); if (o === '__none') none += 1; c = Math.floor(c / k); }
+      const e = evalAssign(assign);
+      if (!e) continue;
+      e.total += none * 5000;
+      if (!best || e.total < best.total) { best = e; bestAssign = assign; }
+    }
+  } else {
+    // много выездов: по одному, по времени — кто может и кому ближе
+    const assign = new Array(n).fill('__none');
+    free.map((r, i) => ({ r, i })).sort((a, b) => a.r.time - b.r.time).forEach(({ i }) => {
+      let pick = '__none'; let pickCost = Infinity;
+      for (const t of techs) {
+        assign[i] = t.key;
+        const e = evalAssign(assign);
+        if (e && e.total < pickCost) { pick = t.key; pickCost = e.total; }
+      }
+      assign[i] = pick;
+    });
+    bestAssign = assign;
+    best = evalAssign(assign);
+  }
+  if (!bestAssign) bestAssign = new Array(n).fill('__none');
+  const unplaced = free.filter((r, i) => bestAssign[i] === '__none');
+  return { assign: bestAssign, free, fixed, noTime, unplaced, per: best?.per || {} };
+}
+
+export function initDispatch({ db, getSetting, audit, isAllowed }) {
+  const techs = DEFAULT_TECHS;
+
+  async function nightWorkers(day) {
+    const from = zoned(day.y, day.m, day.d - 1, 21).toISOString();
+    const to = zoned(day.y, day.m, day.d, 6).toISOString();
+    const set = new Set();
+    const rows = await db.query('SELECT DISTINCT tech_tg_id FROM visits WHERE finished_at >= $1 AND finished_at < $2', [from, to]).catch(() => []);
+    for (const r of rows) { const t = techs.find((x) => x.tg === String(r.tech_tg_id)); if (t) set.add(t.key); }
+    // вчера в таблице выезд после 21:00
+    try {
+      const y = new Date(Date.UTC(day.y, day.m - 1, day.d - 1));
+      const yd = { y: y.getUTCFullYear(), m: y.getUTCMonth() + 1, d: y.getUTCDate() };
+      yd.key = `${pad(yd.d)}.${pad(yd.m)}.${yd.y}`;
+      for (const r of await dayRows(yd, techs)) if (r.tech && r.time != null && r.time >= 21 * 60) set.add(r.tech);
+    } catch { /* нет листа — не страшно */ }
+    return set;
+  }
+
+  /** Строит план и сохраняет. Возвращает {id, text, ok}. */
+  async function buildPlan(arg, byTg) {
+    const day = parseDay(arg);
+    const rows = await dayRows(day, techs);
+    if (!rows.length) return { text: `В таблице «Ip 2026» на ${day.key} выездов нет.` };
+    const free = (await getSetting('free_cfg', null)) || {};
+    const dur = Number(free.dur) > 0 ? Number(free.dur) : 60;
+    const office = ((await getSetting('quests_cfg', null)) || {}).office || {};
+    const start = office.lat != null && office.lon != null ? { lat: Number(office.lat), lon: Number(office.lon) } : null;
+    const notFound = [];
+    for (const r of rows) { r.geo = r.address ? await geocode(r.address) : null; if (!r.geo) notFound.push(r); }
+    const night = await nightWorkers(day);
+    const s = solve(rows, techs, { dur, start, night });
+    const plan = { day: day.key, items: [] };
+    s.free.forEach((r, i) => { if (s.assign[i] && s.assign[i] !== '__none') plan.items.push({ row: r.row, time: r.time, text: r.text, address: r.address, phone: r.phone, pests: r.pests, tech: s.assign[i], fixed: false, geo: r.geo }); });
+    s.fixed.forEach((r) => plan.items.push({ row: r.row, time: r.time, text: r.text, address: r.address, phone: r.phone, pests: r.pests, tech: r.tech, fixed: true, geo: r.geo }));
+    plan.items.sort((a, b) => a.time - b.time);
+    const L = [`🗺 План выездов на ${day.key} (время не меняю)`];
+    if (night.size) L.push(`🌙 Ночью работал: ${[...night].map((k) => techs.find((t) => t.key === k).name).join(', ')} — ставлю попозже (после ${NIGHT_REST}:00), если можно.`);
+    for (const t of techs) {
+      const its = plan.items.filter((x) => x.tech === t.key);
+      const km = s.per[t.key]?.km;
+      L.push('', `👷 ${t.name} — ${its.length} выезд(а)${km ? `, ~${Math.round(km)} км` : ''}`);
+      for (const it of its) L.push(`${hhmm(it.time)} — ${it.address || it.text}${it.fixed ? ' (уже был за ним в таблице)' : ''}${it.geo ? '' : ' ⚠️ адрес не нашёлся на карте'}`);
+    }
+    if (s.unplaced.length) L.push('', '⛔ Нет свободного (в это время оба заняты) — время не меняю, решите сами:', ...s.unplaced.map((r) => `${hhmm(r.time)} — ${r.address || r.text}`));
+    if (s.noTime.length) L.push('', '❓ Без времени в таблице — не распределял:', ...s.noTime.map((r) => `• ${r.address || r.text}`));
+    if (notFound.length) L.push('', `⚠️ Не нашёл на карте ${notFound.length} адрес(а) — для них расстояние не учтено.`);
+    L.push('', 'Нажми «✅ Применить» — каждому придёт его маршрут в бот, а тебе — кого вписать в таблицу.');
+    const id = crypto.randomUUID().slice(0, 12);
+    await db.query('INSERT INTO dispatch_plans (id, day, by_tg, plan, status, created_at) VALUES ($1,$2,$3,$4,$5,$6)', [id, day.key, String(byTg), JSON.stringify(plan), 'new', new Date().toISOString()]);
+    return { id, text: L.join('\n'), ok: plan.items.length > 0 };
+  }
+
+  async function sendPlan(chatId, arg, byTg) {
+    const p = await buildPlan(arg, byTg);
+    const kb = p.id && p.ok ? { inline_keyboard: [[{ text: '✅ Применить', callback_data: `dspok:${p.id}` }, { text: '✖️ Отмена', callback_data: `dspno:${p.id}` }]] } : undefined;
+    for (let i = 0; i < p.text.length; i += 3800) {
+      const last = i + 3800 >= p.text.length;
+      await sendMessage(chatId, escHtml(p.text.slice(i, i + 3800)), last && kb ? { replyMarkup: kb } : {});
+    }
+    return p;
+  }
+
+  async function apply(id, who) {
+    const [row] = await db.query('SELECT * FROM dispatch_plans WHERE id = $1', [id]);
+    if (!row) return { text: 'План не найден' };
+    if (row.status !== 'new') return { text: 'Этот план уже решён' };
+    const plan = JSON.parse(row.plan || '{}');
+    await db.query("UPDATE dispatch_plans SET status = 'applied', decided_by = $1, decided_at = $2 WHERE id = $3", [String(who.id), new Date().toISOString(), id]);
+    const sent = [];
+    for (const t of techs) {
+      const its = (plan.items || []).filter((x) => x.tech === t.key);
+      if (!its.length) continue;
+      const lines = [`🗺 Твои выезды на ${plan.day}:`, ...its.map((x, i) => {
+        const nav = x.geo ? `https://www.google.com/maps/dir/?api=1&destination=${x.geo.lat},${x.geo.lon}` : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(x.address || x.text)}`;
+        return `${i + 1}. ${hhmm(x.time)} — ${x.address || x.text}${x.pests ? ` · ${x.pests}` : ''}${x.phone ? ` · ${x.phone}` : ''}\n   ${nav}`;
+      }), '', 'Время выездов не менялось. Вопросы — Ирине.'];
+      try { await sendMessage(t.tg, escHtml(lines.join('\n'))); sent.push(t.name); } catch (e) { console.error('dispatch send', t.key, e.message); }
+    }
+    const fill = (plan.items || []).filter((x) => !x.fixed).map((x) => `${hhmm(x.time)} ${x.address || x.text} → ${techs.find((t) => t.key === x.tech).sheet}`);
+    await Promise.resolve(audit?.({ id: String(who.id), name: who.name }, 'Распределение выездов', plan.day, fill.join('; ').slice(0, 900))).catch(() => {});
+    return { text: `✅ Маршруты отправлены: ${sent.join(', ') || 'никому (не удалось)'}.${fill.length ? `\nВпиши в таблицу «Ip 2026» (${plan.day}):\n${fill.join('\n')}` : ''}` };
+  }
+
+  async function onCallback(q) {
+    const data = String(q.data || '');
+    if (!data.startsWith('dspok:') && !data.startsWith('dspno:')) return false;
+    const [who] = await db.query("SELECT tg_id AS id, name, role FROM users WHERE tg_id = $1 AND status = 'active'", [String(q.from?.id)]);
+    if (!who || !isAllowed(who.id)) { await answerCallback(q.id, 'Только Ирина или владелец'); return true; }
+    const id = data.slice(6);
+    const chatId = q.message?.chat?.id;
+    if (data.startsWith('dspno:')) {
+      await db.query("UPDATE dispatch_plans SET status = 'cancelled', decided_by = $1, decided_at = $2 WHERE id = $3 AND status = 'new'", [String(who.id), new Date().toISOString(), id]);
+      await answerCallback(q.id, 'Отменено');
+      await editMessage(chatId, q.message.message_id, `${escHtml(q.message.text || '')}\n\n✖️ Отменено`).catch(() => {});
+      return true;
+    }
+    await answerCallback(q.id, 'Отправляю маршруты…');
+    const r = await apply(id, who);
+    await editMessage(chatId, q.message.message_id, `${escHtml(q.message.text || '')}\n\n${escHtml(r.text.split('\n')[0])}`).catch(() => {});
+    await sendMessage(chatId, escHtml(r.text));
+    return true;
+  }
+
+  return { sendPlan, onCallback };
+}
