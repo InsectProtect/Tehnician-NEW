@@ -154,6 +154,23 @@ export function addrVariants(text) {
   return out;
 }
 
+/** Проверка геокодера для владельца: варианты, ответ map.md (кусок), итог. Ключ не отдаётся. */
+export async function geoTest(text) {
+  const vars = addrVariants(text);
+  const out = { variants: vars, mapmd: null, token: !!process.env.MAPMD_TOKEN };
+  if (process.env.MAPMD_TOKEN && vars[0]) {
+    const url = `${process.env.MAPMD_SEARCH_URL || 'https://map.md/api/companies/webmap/search'}?q=${encodeURIComponent(vars[0])}`;
+    try {
+      const r = await fetch(url, { headers: { Authorization: `Basic ${Buffer.from(`${process.env.MAPMD_TOKEN}:`).toString('base64')}`, Accept: 'application/json' }, signal: AbortSignal.timeout(8000) });
+      const body = await r.text();
+      out.mapmd = { status: r.status, sample: body.slice(0, 1500) };
+    } catch (e) { out.mapmd = { error: e.message }; }
+  }
+  geoCache.delete(String(text).toLowerCase());
+  out.result = await geocode(String(text));
+  return out;
+}
+
 async function geocode(address, fallback) {
   const key = address.toLowerCase();
   if (geoCache.has(key)) return geoCache.get(key);

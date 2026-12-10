@@ -4903,6 +4903,14 @@ route('GET', '/api/admin/assistant-log', async ({ user, query }) => {
 }, { access: 'admin', pin: false });
 
 // v139: очередь запросов к amoCRM (пока у сервера нет ключа) — её выполняет Claude на компьютере владельца. Только владелец.
+route('GET', '/api/admin/geo-test', async ({ query, user }) => {
+  must(user.isOwner, 403, 'Только главный администратор');
+  const q = String(query.get('q') || '').trim();
+  must(q.length >= 3, 400, 'Нужен адрес');
+  const { geoTest } = await import('./dispatch.js');
+  return geoTest(q);
+}, { access: 'admin', pin: false });
+
 route('POST', '/api/admin/dispatch/:id/tasks', async ({ params, user }) => {
   must(user.isOwner, 403, 'Только главный администратор');
   const [row] = await db.query('SELECT * FROM dispatch_plans WHERE id = $1', [params.id]);
