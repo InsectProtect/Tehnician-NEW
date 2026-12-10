@@ -5006,7 +5006,15 @@ const sales = initSales({ db, route, must, str, uid, now, getSetting, setSetting
 const mgrWatch = initMgrWatch({ db, getSetting, setSetting });
 const dispatch = initDispatch({ db, getSetting, audit, isAllowed: assistantAllowed });
 const assistant = initAssistant({ db, audit, dispatch, getSetting, setSetting,
-  linkFor: (ym) => (publicBase() ? `${publicBase()}/r/asst/${ym}.md?${signLink(`asst:${ym}`, 3600 * 24 * 60)}` : null) });
+  linkFor: (ym) => (publicBase() ? `${publicBase()}/r/asst/${ym}.md?${signLink(`asst:${ym}`, 3600 * 24 * 60)}` : null),
+  // v143: поручение сотруднику от помощника (Ирина: «дай задачу Раду — привези воды»)
+  createJob: async (author, tg, { title, descr, due_at, due_time }) => {
+    const [u] = await db.query("SELECT tg_id, name, role FROM users WHERE tg_id = $1 AND status = 'active'", [String(tg)]);
+    must(u && u.role !== 'admin', 400, 'Поручения ставятся сотрудникам, не главному администратору');
+    must(u.tg_id !== String(author.id), 400, 'Нельзя поставить поручение самому себе');
+    const f = jobFields({ title, descr: descr || '', due_at: due_at || null, due_time: due_time || '', points: 0, penalty: 0 });
+    return createJobFor(author, u, f);
+  } });
 // «Мой авто»: машина, заправки, ТО, фотопроверки с ИИ — server/src/car.js
 const car = initCar({ db, route, must, str, uid, now, getSetting, setSetting, audit, awardXp, publicBase, TZN, addNotification });
 /** Всё о выполненном выезде для CRM: текст для примечания + данные клиента, станции, замечания с фото, ссылки на PDF. */
@@ -5858,7 +5866,7 @@ async function handleUpdate(u) {
   // v131: обычное сообщение офиса (admin/manager) в личке бота → отвечает помощник Claude
   if (c.type === 'private' && m.text && !text.startsWith('/') && !m.from?.is_bot && m.from?.id) {
     const [me] = await db.query("SELECT tg_id, name, role FROM users WHERE tg_id = $1 AND role IN ('admin', 'manager') AND status = 'active'", [String(m.from.id)]);
-    if (me && await assistant.handle({ chatId: c.id, user: me, text, log })) return;
+    if (me && await assistant.handle({ chatId: c.id, msgId: m.message_id, user: me, text, log })) return;
   }
 
   // сообщение в теме техника → заявка
@@ -6239,6 +6247,13 @@ route('POST', '/api/admin/jobs', async ({ body, user }) => {
     const [u] = await db.query("SELECT tg_id, name, role FROM users WHERE tg_id = $1 AND status = 'active'", [tg]);
     must(u && u.role !== 'admin', 400, 'Поручения ставятся сотрудникам и менеджерам, не главному администратору');
     must(u.tg_id !== user.id, 400, 'Нельзя поставить поручение самому себе');
+    created.push(await createJobFor(user, u, f, reviewer, reviewerName));
+  }
+  return { items: created.map(shapeJob) };
+}, { access: 'admin' });
+
+// v143: одно поручение сотруднику (из POST /api/admin/jobs и от помощника Claude в боте)
+async function createJobFor(user, u, f, reviewer = '', reviewerName = '') {
     const [r] = await db.query('SELECT MAX(job_no) AS m FROM jobs');
     const j = { id: uid(), job_no: (Number(r?.m) || 0) + 1, tg_id: u.tg_id, ...f, status: 'new', author_id: user.id, author_name: user.name, created_at: now(), updated_at: now(), reviewer_id: reviewer, reviewer_name: reviewerName };
     await db.query(`INSERT INTO jobs (id, job_no, tg_id, title, descr, due_at, points, target, status, author_id, author_name, created_at, updated_at, reviewer_id, due_time, ack_alert_at, ack_alert_count, penalty)
@@ -6252,10 +6267,8 @@ route('POST', '/api/admin/jobs', async ({ body, user }) => {
         .catch((e) => { console.error('job send:', e.message); botSendFailed(u.tg_id, e, { extra: [user.id, reviewer], about: `поручение № ${j.job_no}` }).catch(() => {}); });
     }
     if (reviewer) notifyTech(reviewer, `🧑‍⚖️ Вы принимаете работу по поручению № ${j.job_no} «${escHtml(j.title)}» (исполнитель — ${escHtml(u.name)}). Когда он сдаст, придёт сообщение с кнопками.`, { kind: 'info' });
-    created.push({ ...j, tech_name: u.name });
-  }
-  return { items: created.map(shapeJob) };
-}, { access: 'admin' });
+    return { ...j, tech_name: u.name };
+}
 
 route('PATCH', '/api/admin/jobs/:id', async ({ params, body, user }) => {
   const j = await getJob(params.id);

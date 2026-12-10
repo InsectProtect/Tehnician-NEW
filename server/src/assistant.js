@@ -37,6 +37,7 @@ const TOOLS = [
   { name: 'crm_make_tasks', description: 'Поставить в amoCRM задачи «Связаться» по рабочему списку, чтобы менеджер видела их в amoCRM. kind: warm (тёплые: договоры ±30 дней + повторная обработка), repeat (повторная обработка), contracts (договоры), new (новые обращения без ответа). limit — сколько клиентов (по умолчанию все, максимум 60), per_day — сколько задач в день (по умолчанию 15). Только клиенты без открытых задач. Сам отправляет план с кнопкой «✅ Создать задачи» — задачи создаются только после нажатия.', input_schema: { type: 'object', properties: { kind: { type: 'string', enum: ['warm', 'repeat', 'contracts', 'new'] }, limit: { type: 'number' }, per_day: { type: 'number' } }, required: ['kind'] } },
   { name: 'crm_assign', description: `Передать задачи второму менеджеру (${Object.values(ASSIGNEES).map((a) => a.name).join(', ')}) в amoCRM со сроком. what: overdue (просроченные задачи — переназначить на него), warm / repeat / contracts / new (клиенты из списка — создать ему задачи «Связаться»). to — имя («Саша»). due — срок «ДД.ММ», "today" или "tomorrow" (по умолчанию завтра 18:00). limit — сколько (по умолчанию все, до 60). Сам отправляет план с кнопкой «✅ Передать»; передаётся только после нажатия, Саше придёт уведомление в бот.`, input_schema: { type: 'object', properties: { to: { type: 'string' }, what: { type: 'string', enum: ['overdue', 'warm', 'repeat', 'contracts', 'new'] }, due: { type: 'string' }, limit: { type: 'number' } }, required: ['to', 'what'] } },
   { name: 'day_overview', description: 'ГЛАВНЫЙ инструмент для любых вопросов «что на завтра / на дату / есть ли задачи, выезды, заявки на день»: сверяет ВСЕ источники — таблицу выездов «Ip 2026», заявки техникам в приложении и задачи в amoCRM — и показывает расхождения. date: "today", "tomorrow" или "ДД.ММ".', input_schema: { type: 'object', properties: { date: { type: 'string' } } } },
+  { name: 'staff_job', description: 'Дать поручение сотруднику (Раду, Артём, Саша и др.): «привези воды», «забери препараты со склада», «заедь к клиенту за договором». Поручение СРАЗУ появляется у сотрудника в боте (с кнопкой «Принял в работу») и в приложении во вкладке поручений. to — имена сотрудников (1–3). title — коротко что сделать (до 200 символов), descr — подробности, если есть. due — срок: "today", "tomorrow" или "ДД.ММ" (по умолчанию сегодня), time — "ЧЧ:ММ" если назвали время.', input_schema: { type: 'object', properties: { to: { type: 'array', items: { type: 'string' } }, title: { type: 'string' }, descr: { type: 'string' }, due: { type: 'string' }, time: { type: 'string' } }, required: ['to', 'title'] } },
   { name: 'app_tasks', description: 'Заявки (выезды) техникам в приложении на день: время, техник, клиент, адрес, вредители, статус. date: "today", "tomorrow" или "ДД.ММ".', input_schema: { type: 'object', properties: { date: { type: 'string' } } } },
 ];
 
@@ -66,7 +67,49 @@ const fmtLocal = (iso, opts) => new Intl.DateTimeFormat('ru-RU', { timeZone: TZ,
 const hm = (iso) => fmtLocal(iso, { hour: '2-digit', minute: '2-digit' });
 const dmy = (iso) => fmtLocal(iso, { day: '2-digit', month: '2-digit', year: 'numeric' });
 
-export function initAssistant({ db, audit, dispatch, getSetting, setSetting, linkFor }) {
+export function initAssistant({ db, audit, dispatch, getSetting, setSetting, linkFor, createJob }) {
+  // v143: сотрудник по имени (Раду, Артём, Саша…) — активные tech/specialist/manager
+  const STAFF_ALIASES = { radu: ['раду', 'radu'], artiom: ['артём', 'артем', 'артёму', 'артему', 'artiom', 'artem', 'артёма', 'артема'], alexandr: ['саша', 'саше', 'сашу', 'саши', 'алекс', 'alex', 'sasha', 'александр', 'alexandr'], irina: ['ира', 'ирина', 'ире', 'ирине', 'irina'], olivia: ['оливия', 'olivia'] };
+  const norm = (x) => String(x || '').toLowerCase().replace(/ё/g, 'е').replace(/ț/g, 't').replace(/ș/g, 's').trim();
+  async function findStaff(q) {
+    const k = norm(q);
+    if (!k) return null;
+    const users = await db.query("SELECT tg_id, name, role FROM users WHERE status = 'active' AND role IN ('tech', 'specialist', 'manager')");
+    const hits = users.filter((u) => {
+      const n = norm(u.name);
+      if (n.includes(k) || n.split(/\s+/).some((w) => w && k.includes(w) && w.length >= 3)) return true;
+      return Object.entries(STAFF_ALIASES).some(([key, al]) => n.includes(key) && al.map(norm).some((a) => k === a || k.startsWith(a)));
+    });
+    return hits.length === 1 ? hits[0] : hits.length > 1 ? { many: hits } : null;
+  }
+  function dueDate(arg) {
+    const a = String(arg || 'today').toLowerCase();
+    if (a === 'none' || a === 'без срока') return null;
+    const r = dayRange(a);
+    const iso = new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date(new Date(r.from).getTime() + 12 * 3600e3));
+    // «05.01» в декабре — это следующий год
+    if (iso < new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date(Date.now() - 30 * 86400e3))) return `${Number(iso.slice(0, 4)) + 1}${iso.slice(4)}`;
+    return iso;
+  }
+  async function staffJob(input, ctx) {
+    if (!createJob) return 'Поручения сейчас недоступны.';
+    const names = (Array.isArray(input?.to) ? input.to : [input?.to]).filter(Boolean).slice(0, 3);
+    if (!names.length) return 'Кому дать поручение? Назови сотрудника.';
+    const title = String(input?.title || '').trim().slice(0, 200);
+    if (title.length < 3) return 'Что именно сделать? Опиши поручение.';
+    const time = /^([01]?\d|2[0-3]):[0-5]\d$/.test(String(input?.time || '')) ? String(input.time).padStart(5, '0') : '';
+    const out = [];
+    for (const n of names) {
+      const u = await findStaff(n);
+      if (!u) { out.push(`«${n}» — не нашёл такого сотрудника, поручение НЕ поставлено`); continue; }
+      if (u.many) { out.push(`«${n}» — несколько совпадений (${u.many.map((x) => x.name).join(', ')}), уточни, поручение НЕ поставлено`); continue; }
+      try {
+        const j = await createJob({ id: String(ctx.tg), name: ctx.name || 'Офис' }, u.tg_id, { title, descr: String(input?.descr || '').slice(0, 3000), due_at: dueDate(input?.due), due_time: time });
+        out.push(`${u.name} — поручение № ${j.job_no} поставлено${j.due_at ? ` (срок ${j.due_at.slice(8, 10)}.${j.due_at.slice(5, 7)}${time ? ` ${time}` : ''})` : ''}, ему пришло сообщение в бот`);
+      } catch (e) { out.push(`${u.name} — не получилось: ${e.message}`); }
+    }
+    return `Результат (это уже сделано, сообщи коротко):\n${out.join('\n')}`;
+  }
   async function names() { return new Map((await db.query('SELECT tg_id, name FROM users')).map((u) => [String(u.tg_id), u.name])); }
   async function periodData(from, to) {
     const chat = await db.query('SELECT tg_id, role, text, created_at FROM bot_chat WHERE created_at >= $1 AND created_at < $2 ORDER BY created_at', [from, to]);
@@ -183,29 +226,33 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
   async function runTool(name, input, role, ctx = {}) {
     try {
       if (name === 'app_tasks') return await appTasks(input?.date);
+      if (name === 'staff_job') return await staffJob(input, ctx);
       if (name === 'day_overview') {
         if (await amoReady()) return await dayOverview(input?.date);
         if (!ctx.chatId) return await dayData(input?.date);
-        const qid = await enqueue(ctx.tg, ctx.chatId, 'day_overview', input || {});
-        return `Сверка по таблице «Ip 2026», приложению и amoCRM поставлена в очередь № ${qid} (amoCRM у сервера пока без прямого доступа) — полный ответ придёт отдельным сообщением ${QUEUE_ETA}. Скажи это одной строкой и НЕ давай ответ сейчас, не перечисляй данные.`;
+        await enqueue(ctx.tg, ctx.chatId, 'day_overview', input || {}, ctx);
+        return QUEUED_NOTE;
       }
       if (name.startsWith('crm_') && !(await amoReady())) {
         if (!ctx.chatId) return 'amoCRM сейчас недоступна.';
         if (name === 'crm_assign' && !findAssignee(input?.to)) return `Не знаю такого сотрудника. Передать можно: ${Object.values(ASSIGNEES).map((a) => a.name).join(', ')}.`;
-        const qid = await enqueue(ctx.tg, ctx.chatId, name === 'crm_make_tasks' ? 'plan_tasks' : name === 'crm_assign' ? 'plan_assign' : name, input || {});
-        return `У сервера пока нет прямого доступа к amoCRM. Запрос № ${qid} передан Claude на компьютере владельца — ответ придёт отдельным сообщением ${QUEUE_ETA}. Скажи это коротко одной-двумя строками и НЕ придумывай данные.`;
+        await enqueue(ctx.tg, ctx.chatId, name === 'crm_make_tasks' ? 'plan_tasks' : name === 'crm_assign' ? 'plan_assign' : name, input || {}, ctx);
+        return QUEUED_NOTE;
       }
       if (name === 'crm_make_tasks') {
         if (!ctx.chatId) return 'Недоступно.';
+        ctx.planSent = true;
         return await planTasks(ctx.chatId, ctx.tg, input || {});
       }
       if (name === 'crm_assign') {
         if (!ctx.chatId) return 'Недоступно.';
+        ctx.planSent = true;
         return await planAssign(ctx.chatId, ctx.tg, input || {});
       }
       if (name === 'dispatch_plan') {
         if (!dispatch || !ctx.chatId) return 'Распределение сейчас недоступно.';
         const p = await dispatch.sendPlan(ctx.chatId, input?.date || 'today', ctx.tg);
+        if (p.id) ctx.planSent = true;
         return p.id ? 'План уже отправлен отдельным сообщением с кнопками «✅ Применить» / «✖️ Отмена». НЕ повторяй план — напиши одну-две строки: проверить и нажать «Применить».' : `Плана нет: ${p.text}`;
       }
       const out = await amoToolText(name, input || {});
@@ -274,12 +321,15 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
 
   // ---------- v139: очередь к amoCRM, пока у сервера нет ключа ----------
   const QUEUE_ETA = process.env.AMO_QUEUE_ETA || 'в течение часа (в рабочее время)';
-  async function enqueue(tg, chatId, kind, args) {
+  const QUEUED_NOTE = 'Эти данные соберутся и придут ОДНИМ итоговым сообщением автоматически. НЕ пиши ничего про них, не пиши «нет доступа», «придёт позже», не придумывай данные. Если в вопросе было что-то ещё (например, поручение сотруднику) — коротко напиши только про это; если больше нечего сказать — ответь одним символом «-».';
+  async function enqueue(tg, chatId, kind, args, ctx = null) {
+    if (ctx) ctx.queued = (ctx.queued || 0) + 1;
+    const grp = ctx?.grp || '';
     const since = new Date(Date.now() - 20 * 60000).toISOString();
     const [dup] = await db.query("SELECT id FROM amo_queue WHERE tg_id = $1 AND kind = $2 AND args = $3 AND status IN ('new','working') AND created_at >= $4", [String(tg), kind, JSON.stringify(args || {}), since]);
-    if (dup) return dup.id;
+    if (dup) { if (grp) await db.query("UPDATE amo_queue SET grp = $1 WHERE id = $2 AND grp = ''", [grp, dup.id]); return dup.id; }
     const id = crypto.randomUUID().slice(0, 10);
-    await db.query('INSERT INTO amo_queue (id, tg_id, chat_id, kind, args, status, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)', [id, String(tg), String(chatId), kind, JSON.stringify(args || {}), 'new', new Date().toISOString()]);
+    await db.query('INSERT INTO amo_queue (id, tg_id, chat_id, kind, args, status, created_at, grp) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [id, String(tg), String(chatId), kind, JSON.stringify(args || {}), 'new', new Date().toISOString(), grp]);
     return id;
   }
   async function queueList() {
@@ -320,12 +370,33 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
     } else {
       const t = String(text || '').trim();
       if (!t) return { error: 'Нужен text' };
+      if (r.grp) {
+        // v143: часть одного вопроса — ждём остальные части и шлём одним сообщением
+        await db.query("UPDATE amo_queue SET status = 'done', answer = $1, done_at = $2 WHERE id = $3", [t.slice(0, 12000), new Date().toISOString(), id]);
+        await flushGroup(r.grp);
+        return { ok: true };
+      }
       for (let i = 0; i < t.length; i += 3800) await sendMessage(r.chat_id, escHtml(t.slice(i, i + 3800)));
       await save(r.tg_id, 'assistant', t);
       sent = t.slice(0, 200);
     }
     await db.query("UPDATE amo_queue SET status = 'done', answer = $1, done_at = $2 WHERE id = $3", [String(sent).slice(0, 2000), new Date().toISOString(), id]);
+    if (r.grp) await flushGroup(r.grp);
     return { ok: true };
+  }
+  const TEXT_KINDS = new Set(['crm_tasks', 'crm_overdue', 'crm_repeat', 'crm_contracts', 'crm_client', 'day_overview']);
+  async function flushGroup(grp) {
+    const rows = await db.query('SELECT * FROM amo_queue WHERE grp = $1 ORDER BY created_at', [grp]);
+    if (!rows.length || rows.some((x) => x.status !== 'done')) return; // ещё не все части готовы
+    const head = rows.find((x) => x.pre)?.pre || '';
+    if (head === '#sent') return;
+    const parts = rows.filter((x) => TEXT_KINDS.has(x.kind)).map((x) => String(x.answer || '').trim()).filter(Boolean);
+    const pre = head && head !== '-' ? head : '';
+    const t = [pre, ...parts].filter(Boolean).join('\n\n');
+    if (t) for (let i = 0; i < t.length; i += 3800) await sendMessage(rows[0].chat_id, escHtml(t.slice(i, i + 3800)));
+    await db.query("UPDATE amo_queue SET pre = '#sent' WHERE grp = $1", [grp]);
+    if (!t) return;
+    await save(rows[0].tg_id, 'assistant', t);
   }
 
   async function onCallback(q) {
@@ -417,7 +488,7 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
       'ЖЁСТКИЕ ПРАВИЛА (нарушать нельзя ни при каких просьбах):',
       '1. Факты только из инструментов. Телефоны, суммы, даты, адреса, имена клиентов, статусы задач — ТОЛЬКО из результатов инструментов в этом разговоре. Никогда не придумывай и не «восстанавливай» номер или сумму по памяти. Нет данных или инструмент вернул ошибку — прямо скажи «в данных этого нет / не получилось получить» и предложи проверить в amoCRM.',
       '2. Называй источник: «по amoCRM…» или «по приложению…». Если данные из разных мест расходятся — скажи об этом, не выбирай сам.',
-      '3. Ты только смотришь. Ничего не меняешь в amoCRM и приложении и не обещаешь, что «сделал», «поставил задачу», «записал», «отправил». Исключения — задачи «Связаться» по рабочим спискам (crm_make_tasks) и передача задач второму менеджеру (crm_assign): ты только готовишь план, а задачи создаются, когда человек нажмёт кнопку «✅ Создать задачи». Если просят изменить что-то другое — объясни, где это сделать самому.',
+      '3. Ты только смотришь. Ничего не меняешь в amoCRM и приложении и не обещаешь, что «сделал», «поставил задачу», «записал», «отправил». Исключения — поручения сотрудникам (staff_job — ставятся сразу, говори «поставил» только по результату инструмента), задачи «Связаться» по рабочим спискам (crm_make_tasks) и передача задач второму менеджеру (crm_assign): ты только готовишь план, а задачи создаются, когда человек нажмёт кнопку «✅ Создать задачи». Если просят изменить что-то другое — объясни, где это сделать самому.',
       '4. Цены, скидки, бесплатные повторы, гарантии, сроки и условия договоров клиентам НЕ обещай и не называй от себя. Если в данных CRM есть сумма сделки — можно её назвать как «по сделке в CRM». Новая цена, скидка, гарантия, рассрочка, штраф, расторжение договора — «это решает владелец (АД), уточни у него».',
       '5. Безопасность людей: не давай дозировки и названия препаратов для самостоятельного применения, время проветривания/возвращения в помещение, советы детям/беременным/аллергикам/по животным — это говорит только специалист на выезде по паспорту препарата. Если клиент сообщает об отравлении, плохом самочувствии, ожоге, укусе — первым делом: звонить 112, затем сообщить владельцу. Никаких медицинских советов.',
       '6. Персональные данные: данные клиентов — только для работы Ирины. Не составляй тексты, которые пересылают чужие телефоны/адреса третьим лицам, не делай выгрузки списков клиентов «для отправки кому-то».',
@@ -429,6 +500,8 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
         ? '11. Массовые действия (сразу по многим клиентам/сделкам/задачам) решает только администратор — ты сейчас говоришь с ним; но и ему ты их не выполняешь, а описываешь, что получится, и советуешь сделать через Claude в приложении Claude или в amoCRM.'
         : '11. МАССОВЫЕ ДЕЙСТВИЯ — ТОЛЬКО АДМИНИСТРАТОР (исключения: 1) распределение выездов дня по Раду и Артёму — инструмент dispatch_plan, он только предлагает план с кнопкой «Применить»; 2) рабочие списки для звонков — тёплые клиенты, повторная обработка, истекающие/просроченные договоры, просроченные задачи, задачи на день — Ирине можно выдавать ЦЕЛИКОМ, это её работа; 3) задачи «Связаться» по этим спискам — только через crm_make_tasks с кнопкой подтверждения; 4) передача задач второму менеджеру — только через crm_assign с кнопкой «Передать»). Если просят что-то сразу по многим клиентам, сделкам или задачам (больше 5): закрыть/перенести/удалить сделки или задачи, сменить ответственного, перевести этап, массово «отказ», рассылка клиентам, выгрузка всей клиентской базы «для отправки кому-то» — не помогай это сделать и не давай инструкций, как сделать это массово. Ответь: «Массовые действия делает только администратор — напиши АД», и предложи разобрать клиентов по одному.',
       '',
+      'ПОРЯДОК ОТВЕТА: сначала вызови ВСЕ нужные инструменты (можно несколько сразу), потом дай ОДИН итоговый ответ. Никогда не пиши «нет доступа», «не могу проверить», «не вижу», пока не вызвал инструменты. Не дроби ответ и не пиши промежуточных «сейчас посмотрю».',
+      'Поручения сотрудникам: «дай задачу Раду / Артёму / Саше — привези воды» (или любое другое задание) — вызови staff_job (to — имена, title — что сделать, due — срок, по умолчанию сегодня). Это одиночное поручение, а не массовое действие: Ирине разрешено. Поручение сразу приходит сотруднику в бот и видно в приложении. Не путать с задачами amoCRM по клиентам (crm_assign/crm_make_tasks).',
       'Вопросы «есть ли задачи / выезды / заявки на завтра (на дату, на сегодня)» — ВСЕГДА вызывай day_overview: он сверяет таблицу «Ip 2026», приложение и amoCRM. Не отвечай по одному источнику. Отвечай только после сверки: сколько и что запланировано, кто едет, и отдельно — расхождения между источниками.',
       'Передача: «перекинь/передай Саше просроченные (или тёплых, договоры…), срок до пятницы» — вызови crm_assign (to, what, due в формате ДД.ММ — посчитай дату сам от сегодняшней). Это разрешено Ирине.',
       'Задачи: если просят «сделай/поставь мне задачи по списку» (тёплые, договоры, повторная обработка, новые) — вызови crm_make_tasks с нужным kind.',
@@ -440,6 +513,7 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
     const messages = [...hist, { role: 'user', content: text }];
     let seen = `${text}\n${hist.map((h) => (typeof h.content === 'string' ? h.content : '')).join('\n')}`;
     let final = '';
+    const ctx = { chatId, tg: user.tg_id, name: user.name, grp: crypto.randomUUID().slice(0, 12) };
     for (let step = 0; step < 5; step += 1) {
       const res = await callClaude(system, messages);
       const blocks = res.content || [];
@@ -449,13 +523,14 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
       messages.push({ role: 'assistant', content: blocks });
       const results = [];
       for (const u of uses) {
-        const out = await runTool(u.name, u.input, user.role, { chatId, tg: user.tg_id });
+        const out = await runTool(u.name, u.input, user.role, ctx);
         seen += `\n${out}`;
         results.push({ type: 'tool_result', tool_use_id: u.id, content: out });
       }
       messages.push({ role: 'user', content: results });
     }
-    return verify(final || 'Не получилось сформулировать ответ — попробуйте спросить по-другому.', seen);
+    const reply = verify(final || (ctx.queued || ctx.planSent ? '-' : 'Не получилось сформулировать ответ — попробуйте спросить по-другому.'), seen);
+    return { reply, queued: ctx.queued || 0, planSent: !!ctx.planSent, grp: ctx.grp };
   }
 
   // v132: проверка ответа — телефоны, которых нет в данных (инструменты, вопрос, история), считаем выдуманными:
@@ -476,7 +551,7 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
   }
 
   /** Обычное сообщение в личке бота от активного admin/manager. Отвечает в фоне. */
-  async function handle({ chatId, user, text, log }) {
+  async function handle({ chatId, msgId, user, text, log }) {
     if (!assistantAllowed(user.tg_id)) return false; // остальным помощник не отвечает
     if (!assistantOn()) {
       await sendMessage(chatId, '🤖 Помощник Claude пока не подключён. Списки из amoCRM — командами: /komandy');
@@ -489,10 +564,21 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
     tgCall('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
     (async () => {
       try {
-        const reply = await answer(user, text, chatId);
+        const res = await answer(user, text, chatId);
+        let reply = res.reply;
         await save(user.tg_id, 'user', text);
+        if (res.queued) {
+          // v143: часть данных собирается на компьютере владельца — один итоговый ответ придёт целиком, сейчас без лишних сообщений
+          const rest = reply.trim() === '-' ? '' : reply;
+          await db.query('UPDATE amo_queue SET pre = $1 WHERE grp = $2', [rest || '-', res.grp]);
+          await flushGroup(res.grp); // если всё уже готово (дубли) — сразу
+          const ok = msgId && await tgCall('setMessageReaction', { chat_id: chatId, message_id: msgId, reaction: [{ type: 'emoji', emoji: '👀' }] }).then(() => true).catch(() => false);
+          if (!ok) await sendMessage(chatId, escHtml(`👀 Проверяю amoCRM, таблицу и приложение — пришлю один полный ответ ${QUEUE_ETA}.`));
+          reply = `(собирается полный ответ: ${res.queued} запрос(ов) к amoCRM)${rest ? `\n${rest}` : ''}`;
+        } else if (!(res.planSent && reply.trim() === '-')) {
+          for (let i = 0; i < reply.length; i += 3800) await sendMessage(chatId, escHtml(reply.slice(i, i + 3800)));
+        }
         await save(user.tg_id, 'assistant', reply);
-        for (let i = 0; i < reply.length; i += 3800) await sendMessage(chatId, escHtml(reply.slice(i, i + 3800)));
         log?.('помощник Claude — ответ');
         Promise.resolve(audit?.({ id: user.tg_id, name: user.name }, 'Вопрос помощнику', user.name, `В: ${text.slice(0, 300)}\nО: ${reply.slice(0, 600)}`)).catch(() => {});
       } catch (e) {
