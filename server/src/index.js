@@ -7945,13 +7945,22 @@ async function closePosteiOnce() {
 
 /** v149: разово дорисовать кнопку «🔄 Поменять специалиста» на уже висящих в группе активных заявках. */
 async function swapKbOnce() {
-  if (!botEnabled || await getSetting('swap_kb_v149', null)) return;
-  await setSetting('swap_kb_v149', { at: now() });
+  if (!botEnabled || await getSetting('swap_kb_v150', null)) return;
+  await setSetting('swap_kb_v150', { at: now() });
   const rows = await db.query("SELECT * FROM tasks WHERE status IN ('new', 'in_progress') AND visit_id IS NULL AND confirm_id IS NOT NULL AND chat_id IS NOT NULL AND created_at > $1", [new Date(Date.now() - 30 * 864e5).toISOString()]);
   let ok = 0;
   for (const t of rows) {
-    try { await tgCall('editMessageReplyMarkup', { chat_id: t.chat_id, message_id: Number(t.confirm_id), reply_markup: taskKb(t) }); ok++; } catch { /* сообщение удалено или не изменилось */ }
-    await new Promise((r) => setTimeout(r, 400));
+    // v150: в группе Telegram ограничивает частоту правок (429) — пауза 3.5 с и повтор после retry_after
+    for (let a = 0; a < 3; a++) {
+      try { await tgCall('editMessageReplyMarkup', { chat_id: t.chat_id, message_id: Number(t.confirm_id), reply_markup: taskKb(t) }); ok++; break; } catch (e) {
+        if (/not modified/i.test(e.message)) { ok++; break; }
+        const wait = Number((e.message.match(/retry after (\d+)/i) || [])[1]) || 0;
+        console.error(`swapKbOnce № ${t.task_no}: ${e.message}`);
+        if (!wait) break;
+        await new Promise((r) => setTimeout(r, (wait + 1) * 1000));
+      }
+    }
+    await new Promise((r) => setTimeout(r, 3500));
   }
   console.log(`swapKbOnce: ${ok}/${rows.length}`);
 }
