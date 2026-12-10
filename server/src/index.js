@@ -4874,6 +4874,18 @@ route('GET', '/api/admin/assistant-log', async ({ user, query }) => {
   };
 }, { access: 'admin', pin: false });
 
+// v139: очередь запросов к amoCRM (пока у сервера нет ключа) — её выполняет Claude на компьютере владельца. Только владелец.
+route('GET', '/api/admin/amo-queue', async ({ user }) => {
+  must(user.isOwner, 403, 'Только главный администратор');
+  return { items: await assistant.queueList() };
+}, { access: 'admin', pin: false });
+route('POST', '/api/admin/amo-queue/:id/answer', async ({ user, params, body }) => {
+  must(user.isOwner, 403, 'Только главный администратор');
+  const r = await assistant.queueAnswer(params.id, body || {});
+  must(!r.error, 400, r.error);
+  return r;
+}, { access: 'admin', pin: false });
+
 // Тест ежедневного обхода amoCRM (v124): только главный админ, сообщение — ему же; потом /cleanup.
 route('POST', '/api/admin/mgr-watch/test', async ({ user, body }) => {
   must(user.isOwner, 403, 'Только главный администратор');

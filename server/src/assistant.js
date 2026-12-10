@@ -5,7 +5,7 @@
 // v132: отвечает только ASSISTANT_USERS (Ирина + владелец), жёсткие правила в system, проверка телефонов в ответе (verify).
 import crypto from 'node:crypto';
 import { sendMessage, editMessage, escHtml, tgCall, answerCallback } from './tgbot.js';
-import { amoToolText, listCandidates, createListTasks } from './mgrbot.js';
+import { amoToolText, listCandidates, createListTasks, amoReady } from './mgrbot.js';
 
 const KEY = () => process.env.ANTHROPIC_API_KEY || '';
 const MODEL = () => process.env.ASSISTANT_MODEL || 'claude-sonnet-5-5';
@@ -137,6 +137,11 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
   async function runTool(name, input, role, ctx = {}) {
     try {
       if (name === 'app_tasks') return await appTasks(input?.date);
+      if (name.startsWith('crm_') && !(await amoReady())) {
+        if (!ctx.chatId) return 'amoCRM сейчас недоступна.';
+        const qid = await enqueue(ctx.tg, ctx.chatId, name === 'crm_make_tasks' ? 'plan_tasks' : name, input || {});
+        return `У сервера пока нет прямого доступа к amoCRM. Запрос № ${qid} передан Claude на компьютере владельца — ответ придёт отдельным сообщением ${QUEUE_ETA}. Скажи это коротко одной-двумя строками и НЕ придумывай данные.`;
+      }
       if (name === 'crm_make_tasks') {
         if (!ctx.chatId) return 'Недоступно.';
         return await planTasks(ctx.chatId, ctx.tg, input || {});
@@ -155,8 +160,8 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
   }
 
   const KIND_LABEL = { warm: 'тёплые клиенты', repeat: 'повторная обработка', contracts: 'договоры', new: 'новые обращения без ответа' };
-  async function planTasks(chatId, tg, { kind = 'warm', limit, per_day: perDay }) {
-    const items = (await listCandidates(kind)).slice(0, Math.min(60, Math.max(1, Number(limit) || 60)));
+  async function planTasks(chatId, tg, { kind = 'warm', limit, per_day: perDay }, ready = null) {
+    const items = (ready || await listCandidates(kind)).slice(0, Math.min(60, Math.max(1, Number(limit) || 60)));
     if (!items.length) return 'Клиентов без открытых задач по этому списку нет — ставить нечего.';
     const pd = Math.min(30, Math.max(1, Number(perDay) || 15));
     const id = crypto.randomUUID().slice(0, 12);
@@ -169,6 +174,57 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
     const kb = { inline_keyboard: [[{ text: `✅ Создать задачи (${items.length})`, callback_data: `ctk:${id}` }, { text: '✖️ Отмена', callback_data: `ctn:${id}` }]] };
     for (let i = 0; i < text.length; i += 3800) await sendMessage(chatId, escHtml(text.slice(i, i + 3800)), i + 3800 >= text.length ? { replyMarkup: kb } : {});
     return `План на ${items.length} задач уже отправлен отдельным сообщением с кнопкой «✅ Создать задачи». Не повторяй список — одной строкой попроси проверить и нажать кнопку. Задачи ещё НЕ созданы.`;
+  }
+
+  // ---------- v139: очередь к amoCRM, пока у сервера нет ключа ----------
+  const QUEUE_ETA = process.env.AMO_QUEUE_ETA || 'в течение часа (в рабочее время)';
+  async function enqueue(tg, chatId, kind, args) {
+    const since = new Date(Date.now() - 20 * 60000).toISOString();
+    const [dup] = await db.query("SELECT id FROM amo_queue WHERE tg_id = $1 AND kind = $2 AND args = $3 AND status IN ('new','working') AND created_at >= $4", [String(tg), kind, JSON.stringify(args || {}), since]);
+    if (dup) return dup.id;
+    const id = crypto.randomUUID().slice(0, 10);
+    await db.query('INSERT INTO amo_queue (id, tg_id, chat_id, kind, args, status, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)', [id, String(tg), String(chatId), kind, JSON.stringify(args || {}), 'new', new Date().toISOString()]);
+    return id;
+  }
+  async function queueList() {
+    const rows = await db.query("SELECT * FROM amo_queue WHERE status IN ('new','working') ORDER BY created_at LIMIT 20");
+    const out = [];
+    for (const r of rows) {
+      const it = { id: r.id, tg_id: r.tg_id, kind: r.kind, args: JSON.parse(r.args || '{}'), status: r.status, created_at: r.created_at };
+      if (r.kind === 'create_tasks') {
+        const [pl] = await db.query('SELECT items, per_day, kind FROM crm_task_plans WHERE id = $1', [it.args.plan_id]);
+        if (pl) { it.items = JSON.parse(pl.items || '[]'); it.per_day = Number(pl.per_day) || 15; it.list_kind = pl.kind; }
+      }
+      out.push(it);
+    }
+    return out;
+  }
+  async function queueAnswer(id, { text, items, result }) {
+    const [r] = await db.query('SELECT * FROM amo_queue WHERE id = $1', [id]);
+    if (!r) return { error: 'Нет такого запроса' };
+    if (r.status === 'done') return { error: 'Уже выполнен' };
+    const args = JSON.parse(r.args || '{}');
+    let sent = '';
+    if (r.kind === 'plan_tasks') {
+      const res = await planTasks(r.chat_id, r.tg_id, { kind: args.kind || 'warm', limit: args.limit, per_day: args.per_day }, Array.isArray(items) ? items : []);
+      sent = Array.isArray(items) && items.length ? `план на ${items.length} задач` : res;
+      if (!Array.isArray(items) || !items.length) await sendMessage(r.chat_id, escHtml('📝 Клиентов без открытых задач по этому списку нет — ставить нечего.'));
+    } else if (r.kind === 'create_tasks') {
+      const msg = `✅ Создано задач в amoCRM: ${Number(result?.created) || 0}${result?.skipped ? ` (пропущено ${result.skipped} — уже есть задача)` : ''}${result?.last_day ? `, последние — на ${result.last_day}` : ''}.`;
+      await db.query("UPDATE crm_task_plans SET status = 'done', result = $1 WHERE id = $2", [msg, args.plan_id]);
+      await sendMessage(r.chat_id, escHtml(msg));
+      sent = msg;
+      const [u] = await db.query('SELECT name FROM users WHERE tg_id = $1', [r.tg_id]);
+      await Promise.resolve(audit?.({ id: r.tg_id, name: u?.name || r.tg_id }, 'Задачи amoCRM по списку', 'через Claude на компьютере', msg)).catch(() => {});
+    } else {
+      const t = String(text || '').trim();
+      if (!t) return { error: 'Нужен text' };
+      for (let i = 0; i < t.length; i += 3800) await sendMessage(r.chat_id, escHtml(t.slice(i, i + 3800)));
+      await save(r.tg_id, 'assistant', t);
+      sent = t.slice(0, 200);
+    }
+    await db.query("UPDATE amo_queue SET status = 'done', answer = $1, done_at = $2 WHERE id = $3", [String(sent).slice(0, 2000), new Date().toISOString(), id]);
+    return { ok: true };
   }
 
   async function onCallback(q) {
@@ -187,6 +243,12 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
       return true;
     }
     await db.query("UPDATE crm_task_plans SET status = 'working', decided_at = $1 WHERE id = $2", [new Date().toISOString(), id]);
+    if (!(await amoReady())) {
+      await enqueue(tg, chatId, 'create_tasks', { plan_id: id });
+      await answerCallback(q.id, 'Принято');
+      await editMessage(chatId, q.message.message_id, `${escHtml(q.message.text || '')}\n\n⏳ Принято — задачи создаст Claude на компьютере владельца ${QUEUE_ETA}, придёт подтверждение.`).catch(() => {});
+      return true;
+    }
     await answerCallback(q.id, 'Создаю задачи…');
     try {
       const r = await createListTasks(JSON.parse(row.items || '[]'), Number(row.per_day) || 15);
@@ -327,5 +389,5 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
     return true;
   }
 
-  return { handle, onCallback, journalMarkdown, dailyReport };
+  return { handle, onCallback, journalMarkdown, dailyReport, queueList, queueAnswer };
 }

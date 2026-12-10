@@ -25,7 +25,7 @@ async function amoCall(method, pathname, payload) {
 const amoGet = (p) => amoCall('GET', p);
 const amoPost = (p, b) => amoCall('POST', p, b);
 const amoPatch = (p, b) => amoCall('PATCH', p, b);
-const amoReady = async () => Boolean(await amoCreds());
+export const amoReady = async () => Boolean(await amoCreds());
 let crmDomain = '';
 import { sendMessage, escHtml, deleteMessage } from './tgbot.js';
 
