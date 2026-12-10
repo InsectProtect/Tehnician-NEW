@@ -4,7 +4,7 @@
 // Ничего не меняет ни в приложении, ни в amoCRM. История — таблица bot_chat (последние 16 реплик за 2 дня).
 // v132: отвечает только ASSISTANT_USERS (Ирина + владелец), жёсткие правила в system, проверка телефонов в ответе (verify).
 import crypto from 'node:crypto';
-import { sendMessage, editMessage, escHtml, tgCall, answerCallback } from './tgbot.js';
+import { sendMessage, editMessage, escHtml, tgCall, answerCallback, fileUrl } from './tgbot.js';
 import { sheetDayRows } from './dispatch.js';
 import { amoToolText, listCandidates, createListTasks, amoReady, overdueTaskItems, dueAt, fmtDue, assignTasks } from './mgrbot.js';
 
@@ -37,7 +37,7 @@ const TOOLS = [
   { name: 'crm_make_tasks', description: 'Поставить в amoCRM задачи «Связаться» по рабочему списку, чтобы менеджер видела их в amoCRM. kind: warm (тёплые: договоры ±30 дней + повторная обработка), repeat (повторная обработка), contracts (договоры), new (новые обращения без ответа). limit — сколько клиентов (по умолчанию все, максимум 60), per_day — сколько задач в день (по умолчанию 15). Только клиенты без открытых задач. Сам отправляет план с кнопкой «✅ Создать задачи» — задачи создаются только после нажатия.', input_schema: { type: 'object', properties: { kind: { type: 'string', enum: ['warm', 'repeat', 'contracts', 'new'] }, limit: { type: 'number' }, per_day: { type: 'number' } }, required: ['kind'] } },
   { name: 'crm_assign', description: `Передать задачи второму менеджеру (${Object.values(ASSIGNEES).map((a) => a.name).join(', ')}) в amoCRM со сроком. what: overdue (просроченные задачи — переназначить на него), warm / repeat / contracts / new (клиенты из списка — создать ему задачи «Связаться»). to — имя («Саша»). due — срок «ДД.ММ», "today" или "tomorrow" (по умолчанию завтра 18:00). limit — сколько (по умолчанию все, до 60). Сам отправляет план с кнопкой «✅ Передать»; передаётся только после нажатия, Саше придёт уведомление в бот.`, input_schema: { type: 'object', properties: { to: { type: 'string' }, what: { type: 'string', enum: ['overdue', 'warm', 'repeat', 'contracts', 'new'] }, due: { type: 'string' }, limit: { type: 'number' } }, required: ['to', 'what'] } },
   { name: 'day_overview', description: 'ГЛАВНЫЙ инструмент для любых вопросов «что на завтра / на дату / есть ли задачи, выезды, заявки на день»: сверяет ВСЕ источники — таблицу выездов «Ip 2026», заявки техникам в приложении и задачи в amoCRM — и показывает расхождения. date: "today", "tomorrow" или "ДД.ММ".', input_schema: { type: 'object', properties: { date: { type: 'string' } } } },
-  { name: 'staff_job', description: 'Дать поручение сотруднику (Раду, Артём, Саша и др.): «привези воды», «забери препараты со склада», «заедь к клиенту за договором». Поручение СРАЗУ появляется у сотрудника в боте (с кнопкой «Принял в работу») и в приложении во вкладке поручений. to — имена сотрудников (1–3). title — коротко что сделать (до 200 символов), descr — подробности, если есть. due — срок: "today", "tomorrow" или "ДД.ММ" (по умолчанию сегодня), time — "ЧЧ:ММ" если назвали время.', input_schema: { type: 'object', properties: { to: { type: 'array', items: { type: 'string' } }, title: { type: 'string' }, descr: { type: 'string' }, due: { type: 'string' }, time: { type: 'string' } }, required: ['to', 'title'] } },
+  { name: 'staff_job', description: 'Дать поручение сотруднику (Раду, Артём, Саша и др.): «привези воды», «забери препараты со склада», «заедь к клиенту за договором». Бот сам отправляет черновик поручения с кнопками «✅ Поставить» / «✖️ Отмена»; поручение уходит сотруднику (в бот и в приложение) только после нажатия. to — имена сотрудников (1–3). title — коротко что сделать (до 200 символов), descr — подробности, если есть. due — срок: "today", "tomorrow" или "ДД.ММ" (по умолчанию сегодня), time — "ЧЧ:ММ" если назвали время.', input_schema: { type: 'object', properties: { to: { type: 'array', items: { type: 'string' } }, title: { type: 'string' }, descr: { type: 'string' }, due: { type: 'string' }, time: { type: 'string' } }, required: ['to', 'title'] } },
   { name: 'app_tasks', description: 'Заявки (выезды) техникам в приложении на день: время, техник, клиент, адрес, вредители, статус. date: "today", "tomorrow" или "ДД.ММ".', input_schema: { type: 'object', properties: { date: { type: 'string' } } } },
 ];
 
@@ -98,17 +98,24 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
     const title = String(input?.title || '').trim().slice(0, 200);
     if (title.length < 3) return 'Что именно сделать? Опиши поручение.';
     const time = /^([01]?\d|2[0-3]):[0-5]\d$/.test(String(input?.time || '')) ? String(input.time).padStart(5, '0') : '';
-    const out = [];
+    const staff = []; const bad = [];
     for (const n of names) {
       const u = await findStaff(n);
-      if (!u) { out.push(`«${n}» — не нашёл такого сотрудника, поручение НЕ поставлено`); continue; }
-      if (u.many) { out.push(`«${n}» — несколько совпадений (${u.many.map((x) => x.name).join(', ')}), уточни, поручение НЕ поставлено`); continue; }
-      try {
-        const j = await createJob({ id: String(ctx.tg), name: ctx.name || 'Офис' }, u.tg_id, { title, descr: String(input?.descr || '').slice(0, 3000), due_at: dueDate(input?.due), due_time: time });
-        out.push(`${u.name} — поручение № ${j.job_no} поставлено${j.due_at ? ` (срок ${j.due_at.slice(8, 10)}.${j.due_at.slice(5, 7)}${time ? ` ${time}` : ''})` : ''}, ему пришло сообщение в бот`);
-      } catch (e) { out.push(`${u.name} — не получилось: ${e.message}`); }
+      if (!u) bad.push(`«${n}» — не нашёл такого сотрудника`);
+      else if (u.many) bad.push(`«${n}» — несколько совпадений (${u.many.map((x) => x.name).join(', ')}), уточни`);
+      else if (!staff.some((x) => x.tg === u.tg_id)) staff.push({ tg: u.tg_id, name: u.name });
     }
-    return `Результат (это уже сделано, сообщи коротко):\n${out.join('\n')}`;
+    if (!staff.length) return `Поручение НЕ подготовлено: ${bad.join('; ')}.`;
+    if (!ctx.chatId) return 'Недоступно.';
+    const due = dueDate(input?.due);
+    const p = { staff, title, descr: String(input?.descr || '').slice(0, 3000), due_at: due, due_time: time };
+    const id = crypto.randomUUID().slice(0, 12);
+    await db.query('INSERT INTO asst_pending (id, tg_id, chat_id, kind, payload, status, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)', [id, String(ctx.tg), String(ctx.chatId), 'job', JSON.stringify(p), 'new', new Date().toISOString()]);
+    const dueTxt = due ? `${due.slice(8, 10)}.${due.slice(5, 7)}${time ? ` ${time}` : ''}` : 'без срока';
+    const text = `📝 Поручение — проверь и подтверди:\n\nКому: ${staff.map((x) => x.name).join(', ')}\nЧто сделать: ${title}${p.descr ? `\nПодробности: ${p.descr}` : ''}\nСрок: ${dueTxt}${bad.length ? `\n\n⚠️ ${bad.join('; ')}` : ''}\n\nНажми «✅ Поставить» — сотруднику придёт сообщение в бот, поручение появится в приложении.`;
+    await sendMessage(ctx.chatId, escHtml(text), { replyMarkup: { inline_keyboard: [[{ text: '✅ Поставить', callback_data: `sjk:${id}` }, { text: '✖️ Отмена', callback_data: `sjn:${id}` }]] } });
+    ctx.planSent = true;
+    return 'Черновик поручения уже отправлен отдельным сообщением с кнопками «✅ Поставить» / «✖️ Отмена». Поручение ещё НЕ поставлено. Если больше нечего сказать — ответь одним символом «-».';
   }
   async function names() { return new Map((await db.query('SELECT tg_id, name FROM users')).map((u) => [String(u.tg_id), u.name])); }
   async function periodData(from, to) {
@@ -399,8 +406,39 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
     await save(rows[0].tg_id, 'assistant', t);
   }
 
+  // v146: подтверждение поручения кнопкой
+  async function onJobCallback(q, data) {
+    const tg = String(q.from?.id || '');
+    if (!assistantAllowed(tg)) { await answerCallback(q.id, 'Только Ирина или владелец'); return true; }
+    const id = data.slice(4);
+    const chatId = q.message?.chat?.id;
+    const [row] = await db.query("SELECT * FROM asst_pending WHERE id = $1 AND kind = 'job'", [id]);
+    if (!row || row.status !== 'new') { await answerCallback(q.id, 'Уже решено'); return true; }
+    if (data.startsWith('sjn:')) {
+      await db.query("UPDATE asst_pending SET status = 'cancelled' WHERE id = $1", [id]);
+      await answerCallback(q.id, 'Отменено');
+      await editMessage(chatId, q.message.message_id, `${escHtml(q.message.text || '')}\n\n✖️ Отменено`).catch(() => {});
+      return true;
+    }
+    await db.query("UPDATE asst_pending SET status = 'done' WHERE id = $1", [id]);
+    await answerCallback(q.id, 'Ставлю…');
+    const p = JSON.parse(row.payload || '{}');
+    const [me] = await db.query('SELECT name FROM users WHERE tg_id = $1', [tg]);
+    const out = [];
+    for (const s of p.staff || []) {
+      try {
+        const j = await createJob({ id: tg, name: me?.name || 'Офис' }, s.tg, { title: p.title, descr: p.descr, due_at: p.due_at, due_time: p.due_time });
+        out.push(`✅ ${s.name} — поручение № ${j.job_no}`);
+      } catch (e) { out.push(`⚠️ ${s.name} — не получилось: ${e.message}`); }
+    }
+    await editMessage(chatId, q.message.message_id, `${escHtml(q.message.text || '')}\n\n${escHtml(out.join('\n'))}`).catch(() => {});
+    Promise.resolve(audit?.({ id: tg, name: me?.name || tg }, 'Поручение через помощника', p.title, out.join('; '))).catch(() => {});
+    return true;
+  }
+
   async function onCallback(q) {
     const data = String(q.data || '');
+    if (data.startsWith('sjk:') || data.startsWith('sjn:')) return onJobCallback(q, data);
     if (!data.startsWith('ctk:') && !data.startsWith('ctn:')) return false;
     const tg = String(q.from?.id || '');
     if (!assistantAllowed(tg)) { await answerCallback(q.id, 'Только Ирина или владелец'); return true; }
@@ -501,7 +539,7 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
         : '11. МАССОВЫЕ ДЕЙСТВИЯ — ТОЛЬКО АДМИНИСТРАТОР (исключения: 1) распределение выездов дня по Раду и Артёму — инструмент dispatch_plan, он только предлагает план с кнопкой «Применить»; 2) рабочие списки для звонков — тёплые клиенты, повторная обработка, истекающие/просроченные договоры, просроченные задачи, задачи на день — Ирине можно выдавать ЦЕЛИКОМ, это её работа; 3) задачи «Связаться» по этим спискам — только через crm_make_tasks с кнопкой подтверждения; 4) передача задач второму менеджеру — только через crm_assign с кнопкой «Передать»). Если просят что-то сразу по многим клиентам, сделкам или задачам (больше 5): закрыть/перенести/удалить сделки или задачи, сменить ответственного, перевести этап, массово «отказ», рассылка клиентам, выгрузка всей клиентской базы «для отправки кому-то» — не помогай это сделать и не давай инструкций, как сделать это массово. Ответь: «Массовые действия делает только администратор — напиши АД», и предложи разобрать клиентов по одному.',
       '',
       'ПОРЯДОК ОТВЕТА: сначала вызови ВСЕ нужные инструменты (можно несколько сразу), потом дай ОДИН итоговый ответ. Никогда не пиши «нет доступа», «не могу проверить», «не вижу», пока не вызвал инструменты. Не дроби ответ и не пиши промежуточных «сейчас посмотрю».',
-      'Поручения сотрудникам: «дай задачу Раду / Артёму / Саше — привези воды» (или любое другое задание) — вызови staff_job (to — имена, title — что сделать, due — срок, по умолчанию сегодня). Это одиночное поручение, а не массовое действие: Ирине разрешено. Поручение сразу приходит сотруднику в бот и видно в приложении. Не путать с задачами amoCRM по клиентам (crm_assign/crm_make_tasks).',
+      'Поручения сотрудникам: «дай задачу Раду / Артёму / Саше — привези воды» (или любое другое задание) — вызови staff_job (to — имена, title — что сделать, due — срок, по умолчанию сегодня). Это одиночное поручение, а не массовое действие: Ирине разрешено. staff_job присылает черновик с кнопкой «✅ Поставить» — поручение уходит только после нажатия; не пиши, что поручение поставлено. Не путать с задачами amoCRM по клиентам (crm_assign/crm_make_tasks).',
       'Вопросы «есть ли задачи / выезды / заявки на завтра (на дату, на сегодня)» — ВСЕГДА вызывай day_overview: он сверяет таблицу «Ip 2026», приложение и amoCRM. Не отвечай по одному источнику. Отвечай только после сверки: сколько и что запланировано, кто едет, и отдельно — расхождения между источниками.',
       'Передача: «перекинь/передай Саше просроченные (или тёплых, договоры…), срок до пятницы» — вызови crm_assign (to, what, due в формате ДД.ММ — посчитай дату сам от сегодняшней). Это разрешено Ирине.',
       'Задачи: если просят «сделай/поставь мне задачи по списку» (тёплые, договоры, повторная обработка, новые) — вызови crm_make_tasks с нужным kind.',
@@ -550,6 +588,45 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
     return bad ? `${out}\n\n⚠️ ${bad === 1 ? 'Один номер не нашёлся' : `${bad} номера не нашлись`} в данных — я его скрыл. Проверь в amoCRM.` : out;
   }
 
+  // v146: голосовые — распознавание речи (OpenAI-совместимый API: STT_API_KEY | OPENAI_API_KEY, STT_URL, STT_MODEL)
+  const STT_KEY = () => process.env.STT_API_KEY || process.env.OPENAI_API_KEY || '';
+  async function transcribe(fileId) {
+    const url = await fileUrl(fileId);
+    const audio = await fetch(url);
+    if (!audio.ok) throw new Error(`Telegram: файл не скачался (${audio.status})`);
+    const buf = Buffer.from(await audio.arrayBuffer());
+    const fd = new FormData();
+    fd.append('file', new Blob([buf], { type: 'audio/ogg' }), 'voice.ogg');
+    fd.append('model', process.env.STT_MODEL || 'whisper-1');
+    fd.append('prompt', 'Insect Protect, дезинсекция, дератизация, Раду, Артём, Саша, Ирина, amoCRM, Кишинёв, поручение, задача, клиент, договор.');
+    const r = await fetch(process.env.STT_URL || 'https://api.openai.com/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${STT_KEY()}` }, body: fd });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j?.error?.message || `распознавание: ошибка ${r.status}`);
+    return String(j.text || '').trim();
+  }
+  async function handleVoice({ chatId, msgId, user, fileId, duration, log }) {
+    if (!assistantAllowed(user.tg_id)) return false;
+    if (!STT_KEY()) {
+      await sendMessage(chatId, escHtml('🎤 Голосовые пока не подключены. Надиктуйте текст микрофоном на клавиатуре — придёт обычным сообщением, я отвечу.'));
+      return true;
+    }
+    if (Number(duration) > 300) { await sendMessage(chatId, escHtml('🎤 Голосовое длиннее 5 минут — разбейте на части, пожалуйста.')); return true; }
+    tgCall('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
+    (async () => {
+      try {
+        const text = await transcribe(fileId);
+        if (!text) { await sendMessage(chatId, escHtml('🎤 Не разобрал голосовое — повторите, пожалуйста, или напишите текстом.')); return; }
+        await sendMessage(chatId, `🎤 <i>Распознал:</i> «${escHtml(text.slice(0, 1500))}»`, { replyTo: msgId }).catch(() => {});
+        log?.('помощник Claude — голосовое распознано');
+        await handle({ chatId, msgId, user, text, log });
+      } catch (e) {
+        console.error('voice', e);
+        await sendMessage(chatId, escHtml(`⚠️ Голосовое не распознано (${e.message}). Напишите текстом, пожалуйста.`)).catch(() => {});
+      }
+    })();
+    return true;
+  }
+
   /** Обычное сообщение в личке бота от активного admin/manager. Отвечает в фоне. */
   async function handle({ chatId, msgId, user, text, log }) {
     if (!assistantAllowed(user.tg_id)) return false; // остальным помощник не отвечает
@@ -590,5 +667,5 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
     return true;
   }
 
-  return { handle, onCallback, journalMarkdown, dailyReport, queueList, queueAnswer, dayData };
+  return { handle, handleVoice, onCallback, journalMarkdown, dailyReport, queueList, queueAnswer, dayData };
 }

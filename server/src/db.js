@@ -542,6 +542,7 @@ const MIGRATIONS = [
   "CREATE TABLE IF NOT EXISTS amo_queue (id TEXT PRIMARY KEY, tg_id TEXT NOT NULL, chat_id TEXT NOT NULL, kind TEXT NOT NULL, args TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'new', answer TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, done_at TEXT)",
   "ALTER TABLE amo_queue ADD COLUMN grp TEXT NOT NULL DEFAULT ''",
   "ALTER TABLE amo_queue ADD COLUMN pre TEXT NOT NULL DEFAULT ''",
+  "CREATE TABLE IF NOT EXISTS asst_pending (id TEXT PRIMARY KEY, tg_id TEXT NOT NULL, chat_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'new', created_at TEXT NOT NULL)",
   "CREATE TABLE IF NOT EXISTS dispatch_plans (id TEXT PRIMARY KEY, day TEXT NOT NULL, by_tg TEXT NOT NULL, plan TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new', created_at TEXT NOT NULL, decided_by TEXT, decided_at TEXT)",
 ];
 

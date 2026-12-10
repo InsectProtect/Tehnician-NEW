@@ -5868,6 +5868,12 @@ async function handleUpdate(u) {
     }
   }
 
+  // v146: голосовое офиса в личке бота → распознавание → помощник
+  if (c.type === 'private' && (m.voice || m.audio) && !m.from?.is_bot && m.from?.id) {
+    const [me] = await db.query("SELECT tg_id, name, role FROM users WHERE tg_id = $1 AND role IN ('admin', 'manager') AND status = 'active'", [String(m.from.id)]);
+    const v = m.voice || m.audio;
+    if (me && await assistant.handleVoice({ chatId: c.id, msgId: m.message_id, user: me, fileId: v.file_id, duration: v.duration, log })) return;
+  }
   // v131: обычное сообщение офиса (admin/manager) в личке бота → отвечает помощник Claude
   if (c.type === 'private' && m.text && !text.startsWith('/') && !m.from?.is_bot && m.from?.id) {
     const [me] = await db.query("SELECT tg_id, name, role FROM users WHERE tg_id = $1 AND role IN ('admin', 'manager') AND status = 'active'", [String(m.from.id)]);
