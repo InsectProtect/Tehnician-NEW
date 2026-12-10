@@ -358,6 +358,27 @@ async function runMgr({ chatId, cmd, arg, log }) {
   }
 }
 
+/** Для помощника Claude (assistant.js): те же списки, что у команд, обычным текстом. Только чтение. */
+export async function amoToolText(name, args = {}) {
+  const cr = await amoCreds();
+  if (!cr) return 'amoCRM пока не подключена к серверу — данных из CRM нет. Скажи об этом и предложи спросить владельца.';
+  crmDomain = cr.domain;
+  let html = '';
+  if (name === 'crm_tasks') {
+    const a = String(args.date || 'today').toLowerCase();
+    let d = todayStart();
+    if (a === 'tomorrow' || a === 'завтра') { const t = todayStart() + DAY + 3600; const p = localParts(t); d = dayStart(p.y, p.m, p.d); }
+    else if (a !== 'today' && a !== 'сегодня') d = parseDateArg(a) || d;
+    html = await tasksText(d, d + DAY - 1, `Задачи на ${fmtDay(d)}`);
+  } else if (name === 'crm_overdue') html = await overdueText();
+  else if (name === 'crm_repeat') html = await repeatText();
+  else if (name === 'crm_contracts') html = await contractsText();
+  else if (name === 'crm_client') html = await clientText(String(args.query || ''));
+  else return 'Неизвестный инструмент';
+  return String(html || '').replace(/<a href="([^"]+)">[^<]*<\/a>/g, '$1').replace(/<[^>]+>/g, '')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&').slice(0, 8000);
+}
+
 export const MGR_MENU = [
   { command: 'zadachi', description: 'Задачи на сегодня' },
   { command: 'zavtra', description: 'Задачи на завтра' },

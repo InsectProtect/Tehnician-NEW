@@ -39,6 +39,7 @@ import { editMessage, answerCallback, deleteMessage } from './tgbot.js';
 import { storageOn, uploadMaxBytes, objectKey, headObject, getObject, deleteObject, objectUrl, presign } from './storage.js';
 import { buildRecommendations, PESTS_BY_PROCEDURE } from './recs.js';
 import { handleMgrCommand, initMgrWatch, watchTest, watchTestCleanup } from './mgrbot.js';
+import { initAssistant } from './assistant.js';
 import { botEnabled, sendMessage, sendPhotos, discoverChats, escHtml, setWebhook, webhookSecret, chatTitle } from './tgbot.js';
 import { visitReportHtml } from './pages.js';
 import { importClients, searchLocalClients, getLocalClient, createClient } from './clients.js';
@@ -4968,6 +4969,7 @@ async function xpTotal(tgId) { return Number((await db.query('SELECT COALESCE(SU
 const sales = initSales({ db, route, must, str, uid, now, getSetting, setSetting, audit, awardXp, xpTotal, levelOf, publicBase, TZN, notifyTech, taskSummary, pointsConfig });
 // ежедневный обход amoCRM: задачи «Связаться» + сообщение менеджеру от бота (mgrbot.js, v123)
 const mgrWatch = initMgrWatch({ db, getSetting, setSetting });
+const assistant = initAssistant({ db, audit });
 // «Мой авто»: машина, заправки, ТО, фотопроверки с ИИ — server/src/car.js
 const car = initCar({ db, route, must, str, uid, now, getSetting, setSetting, audit, awardXp, publicBase, TZN, addNotification });
 /** Всё о выполненном выезде для CRM: текст для примечания + данные клиента, станции, замечания с фото, ссылки на PDF. */
@@ -5806,6 +5808,12 @@ async function handleUpdate(u) {
       }
       return;
     }
+  }
+
+  // v131: обычное сообщение офиса (admin/manager) в личке бота → отвечает помощник Claude
+  if (c.type === 'private' && m.text && !text.startsWith('/') && !m.from?.is_bot && m.from?.id) {
+    const [me] = await db.query("SELECT tg_id, name, role FROM users WHERE tg_id = $1 AND role IN ('admin', 'manager') AND status = 'active'", [String(m.from.id)]);
+    if (me) { await assistant.handle({ chatId: c.id, user: me, text, log }); return; }
   }
 
   // сообщение в теме техника → заявка
