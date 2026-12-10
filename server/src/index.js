@@ -4876,6 +4876,15 @@ route('GET', '/api/admin/assistant-log', async ({ user, query }) => {
 }, { access: 'admin', pin: false });
 
 // v139: очередь запросов к amoCRM (пока у сервера нет ключа) — её выполняет Claude на компьютере владельца. Только владелец.
+route('POST', '/api/admin/dispatch/:id/tasks', async ({ params, user }) => {
+  must(user.isOwner, 403, 'Только главный администратор');
+  const [row] = await db.query('SELECT * FROM dispatch_plans WHERE id = $1', [params.id]);
+  must(row && row.status === 'applied', 404, 'План не найден или не применён');
+  const { DEFAULT_TECHS } = await import('./dispatch.js');
+  const r = await tasksFromPlan(JSON.parse(row.plan || '{}'), { id: user.id, name: user.name }, DEFAULT_TECHS);
+  await audit(user, 'Заявки из распределения', row.day, JSON.stringify(r).slice(0, 500));
+  return r;
+}, { access: 'admin', pin: false });
 route('GET', '/api/admin/amo-check', async ({ user }) => {
   must(user.isOwner, 403, 'Только главный администратор');
   return amoPing();
@@ -5009,7 +5018,7 @@ async function xpTotal(tgId) { return Number((await db.query('SELECT COALESCE(SU
 const sales = initSales({ db, route, must, str, uid, now, getSetting, setSetting, audit, awardXp, xpTotal, levelOf, publicBase, TZN, notifyTech, taskSummary, pointsConfig });
 // ежедневный обход amoCRM: задачи «Связаться» + сообщение менеджеру от бота (mgrbot.js, v123)
 const mgrWatch = initMgrWatch({ db, getSetting, setSetting });
-const dispatch = initDispatch({ db, getSetting, audit, isAllowed: assistantAllowed });
+const dispatch = initDispatch({ db, getSetting, audit, isAllowed: assistantAllowed, makeTasks: (plan, who, techs) => tasksFromPlan(plan, who, techs) });
 const assistant = initAssistant({ db, audit, dispatch, getSetting, setSetting,
   linkFor: (ym) => (publicBase() ? `${publicBase()}/r/asst/${ym}.md?${signLink(`asst:${ym}`, 3600 * 24 * 60)}` : null),
   // v143: поручение сотруднику от помощника (Ирина: «дай задачу Раду — привези воды»)
@@ -6681,6 +6690,45 @@ function addrNear(a, b) {
   return [...wa].some((w) => wb.has(w)) && num(a) !== '' && num(a) === num(b);
 }
 /** Активная заявка на тот же день с тем же телефоном и адресом (или тем же адресом и клиентом) — возможный дубль. */
+// v147: распределение выездов → заявки: в тему техника в группе (копия) и технику в бот. Повтор не создаёт дубли.
+async function tasksFromPlan(plan, who, techs) {
+  const m = /^(\d{1,2})\.(\d{1,2})\.(\d{4})$/.exec(String(plan.day || ''));
+  if (!m) throw new Error('нет даты плана');
+  const binds = await topicBindings();
+  const opts = await parseOpts();
+  const out = { created: 0, skipped: 0, failed: [] };
+  for (const x of plan.items || []) {
+    const t = techs.find((y) => y.key === x.tech);
+    if (!t?.tg) continue;
+    const h = Math.floor(Number(x.time) / 60); const mi = Number(x.time) % 60;
+    const planned = zonedIso(+m[3], +m[2], +m[1], h, mi);
+    const ph8 = last8(x.phone);
+    const same = await db.query(`SELECT id FROM tasks WHERE status IN (${ACTIVE_TASK.map((_, i) => `$${i + 1}`).join(',')}) AND planned_at IS NOT NULL`, ACTIVE_TASK);
+    let dup = false;
+    if (same.length) {
+      const rows = await db.query(`SELECT phone, planned_at, address FROM tasks WHERE id IN (${same.map((_, i) => `$${i + 1}`).join(',')})`, same.map((r) => r.id));
+      dup = rows.some((r) => dayOf(r.planned_at) === dayOf(planned) && Math.abs(new Date(r.planned_at) - new Date(planned)) <= 45 * 60000
+        && ((ph8.length === 8 && last8(r.phone) === ph8) || sameAddress(x.address || x.text, r.address)));
+    }
+    if (dup) { out.skipped += 1; continue; }
+    const parsed = parseTask(`${x.text}\n${x.pests || ''}\n${x.phone || ''}`, new Date(planned), opts) || {};
+    parsed.company = parsed.company || '';
+    parsed.planned_at = planned; parsed.has_time = true;
+    parsed.address = parsed.address || x.address || x.text;
+    parsed.phone = parsed.phone || x.phone || '';
+    parsed.pests = parsed.pests || [];
+    parsed.comment = parsed.comment || '';
+    if (x.pests && !parsed.pests.length) parsed.comment = [parsed.comment, `Вредитель (таблица): ${x.pests}`].filter(Boolean).join('\n');
+    const key = Object.keys(binds).find((k) => String(binds[k]) === String(t.tg));
+    const [chatId, thread] = key ? key.split(':') : [null, null];
+    try {
+      const ct = await createTask({ parsed, tech: String(t.tg), chatId, threadId: thread && thread !== '0' ? thread : null, messageId: null, author: `Распределение (${who.name || 'офис'})`, authorId: who.id, trusted: true });
+      if (ct) out.created += 1; else out.failed.push(`${x.address || x.text}: техник не найден`);
+    } catch (e) { out.failed.push(`${x.address || x.text}: ${e.message}`); }
+  }
+  return out;
+}
+
 async function findDupTask(p, { excludeId = null } = {}) {
   const day = p.planned_at ? dayOf(p.planned_at) : '';
   const ph = last8(p.phone);

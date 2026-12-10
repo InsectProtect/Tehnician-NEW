@@ -208,7 +208,7 @@ export async function sheetDayRows(arg) {
   return { day: day.key, rows: rows.map((r) => ({ time: r.time != null ? `${pad(Math.floor(r.time / 60))}:${pad(r.time % 60)}` : (r.timeRaw || 'без времени'), text: r.text, phone: r.phone, pests: r.pests, tech: r.tech ? DEFAULT_TECHS.find((t) => t.key === r.tech).name : '' })) };
 }
 
-export function initDispatch({ db, getSetting, audit, isAllowed }) {
+export function initDispatch({ db, getSetting, audit, isAllowed, makeTasks }) {
   const techs = DEFAULT_TECHS;
 
   async function nightWorkers(day) {
@@ -287,9 +287,15 @@ export function initDispatch({ db, getSetting, audit, isAllowed }) {
       }), '', 'Время выездов не менялось. Вопросы — Ирине.'];
       try { await sendMessage(t.tg, escHtml(lines.join('\n'))); sent.push(t.name); } catch (e) { console.error('dispatch send', t.key, e.message); }
     }
+    // v147: выезды плана → заявки в группу (тема техника) → техникам в бот, как при обычной заявке
+    let made = null;
+    if (makeTasks) {
+      try { made = await makeTasks(plan, who, techs); } catch (e) { console.error('dispatch tasks', e); made = { error: e.message }; }
+    }
     const fill = (plan.items || []).filter((x) => !x.fixed).map((x) => `${hhmm(x.time)} ${x.address || x.text} → ${techs.find((t) => t.key === x.tech).sheet}`);
     await Promise.resolve(audit?.({ id: String(who.id), name: who.name }, 'Распределение выездов', plan.day, fill.join('; ').slice(0, 900))).catch(() => {});
-    return { text: `✅ Маршруты отправлены: ${sent.join(', ') || 'никому (не удалось)'}.${fill.length ? `\nВпиши в таблицу «Ip 2026» (${plan.day}):\n${fill.join('\n')}` : ''}` };
+    const mk = made ? (made.error ? `\n⚠️ Заявки не созданы: ${made.error}` : `\n📋 Заявки в группу и ребятам в бот: создано ${made.created}${made.skipped ? `, уже были ${made.skipped}` : ''}${made.failed?.length ? `, не получилось: ${made.failed.join('; ')}` : ''}.`) : '';
+    return { text: `✅ Маршруты отправлены: ${sent.join(', ') || 'никому (не удалось)'}.${mk}${fill.length ? `\nВпиши в таблицу «Ip 2026» (${plan.day}):\n${fill.join('\n')}` : ''}` };
   }
 
   async function onCallback(q) {
