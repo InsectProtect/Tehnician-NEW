@@ -295,16 +295,6 @@ export function RegisterSheet({ visitId, code, nextNumber, onClose, onRegistered
   const [busy, setBusy] = useState(false);
   const t = cfg.stationTargets.find((x) => x.id === target);
 
-  // v129: на кнопке — чего не хватает (вместо безликого «Завершить»)
-  const cashAmount = Number(pay.amount.replace(',', '.').replace(/\s/g, ''));
-  const blocker = missingAssessment ? 'Заполните оценку объекта'
-    : !pay.payment ? 'Выберите оплату ↑'
-      : pay.payment === 'cash' && !(cashAmount > 0) ? 'Введите сумму наличных ↑'
-        : noProducts ? 'Укажите препараты'
-          : st && !checkedTraps.length ? 'Проверьте хотя бы одну станцию'
-            : needSkip ? 'Причина непроверенных станций'
-              : needEarly ? 'Укажите причину раннего закрытия' : '';
-
   async function submit() {
     setBusy(true);
     try {
@@ -435,6 +425,16 @@ export function FinishSheet({ visitId, traps, visit, observations, fromLead, onC
   // v97: без препаратов акт не закрывается
   const noProducts = !st && !visit.products.length;
   const needSkip = st && unchecked.length > 0 && skip.trim().length < 3;
+
+  // v129: на кнопке — чего не хватает (вместо безликого «Завершить»)
+  const cashAmount = Number(pay.amount.replace(',', '.').replace(/\s/g, ''));
+  const blocker = missingAssessment ? 'Заполните оценку объекта'
+    : !pay.payment ? 'Выберите оплату ↑'
+      : pay.payment === 'cash' && !(cashAmount > 0) ? 'Введите сумму наличных ↑'
+        : noProducts ? 'Укажите препараты'
+          : st && !checkedTraps.length ? 'Проверьте хотя бы одну станцию'
+            : needSkip ? 'Причина непроверенных станций'
+              : needEarly ? 'Укажите причину раннего закрытия' : '';
 
   async function submit() {
     if (!pay.payment) {
