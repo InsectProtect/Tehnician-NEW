@@ -118,14 +118,58 @@ async function viaMapMd(q) {
   };
   return find(j);
 }
-async function geocode(address) {
+/** Чистит строку таблицы до адреса и даёт варианты запроса: полный → улица+дом → улица → населённый пункт. */
+export function addrVariants(text) {
+  const B = '(?<![\\p{L}\\d])'; // граница слова с учётом кириллицы и диакритики
+  const E = '(?![\\p{L}])';
+  const R = (src, fl = 'giu') => new RegExp(src.replaceAll('<B>', B).replaceAll('<E>', E), fl);
+  let s = ' ' + String(text || '') + ' ';
+  s = s.replace(/[„“”"«»][^„“”"«»]{1,60}[„“”"«»]/g, ' ') // „GUSTELIER GRUP”
+    .replace(R('<B>(S\\.?\\s?R\\.?\\s?L|S\\.A|I\\.I|Î\\.I|I\\.C\\.S|O\\.O\\.O|ООО|SRL|ICS)\\.?<E>'), ' ')
+    .replace(/\+?\d[\d\s-]{7,}\d/g, ' ') // телефоны
+    .replace(R('[,;]?\\s*<B>(sc|scara|et|etaj|ap|apt|of|oficiu|bloc(?:ul)?|bl|corp(?:ul)?|кв|под|эт)\\.?\\s*[\\p{L}\\d/-]{0,5}(?=[\\s,;.]|$)'), ' ')
+    .replace(R('<B>(nr|no)\\.\\s*|№\\s*'), ' ')
+    .replace(R('<B>(bd|b-dul|blvd)\\.\\s*|<B>bd\\s+'), 'bulevardul ')
+    .replace(R('<B>str\\.\\s*|<B>str\\s+'), 'strada ').replace(R('<B>(ul|ул)\\.\\s*'), 'strada ')
+    .replace(R('<B>(şos|șos|sos)\\.\\s*'), 'șoseaua ').replace(R('<B>(pr|prosp|пр)\\.\\s*'), 'bulevardul ')
+    .replace(R('<B>(r-l|r-n|rl|raionul|р-н)\\.?\\s*'), 'raionul ')
+    .replace(R('<B>(mun|or|s|sat|com|с)\\.\\s*'), ' ')
+    .replace(/(?<![\p{L}])[A-ZĂÂÎȘŞȚŢ-]{3,}(?:\s+[A-ZĂÂÎȘŞȚŢ-]{2,})+(?![\p{L}])/gu, ' ') // НАЗВАНИЕ ФИРМЫ КАПСОМ
+    .replace(/\s+/g, ' ').replace(/\s*,\s*/g, ', ').replace(/(,\s*)+/g, ', ').replace(/^[\s,.-]+|[\s,.-]+$/g, '').trim();
+  // всё до слова-улицы — обычно название объекта
+  const st = s.search(/(?<![\p{L}])(bulevardul|strada|șoseaua|calea|aleea|piața|stradela)(?![\p{L}])/iu);
+  if (st > 0) s = s.slice(st);
+  // одно слово без цифр (только название фирмы) — не адрес
+  if (!/\d/.test(s) && !/raionul|,/.test(s) && s.split(' ').length < 2) s = '';
+  const out = [];
+  const add = (q) => { q = String(q || '').replace(/\s+/g, ' ').replace(/^[\s,.-]+|[\s,.-]+$/g, '').trim(); if (q.length >= 4 && !out.includes(q)) out.push(q); };
+  add(s);
+  // улица + номер дома: «слова 76/1» → «слова 76»
+  const m = s.match(/((?:bulevardul|strada|șoseaua|calea|aleea|piața|stradela|ул\.?|улица)?\s*[\p{L}][\p{L}\s.'-]{2,40}?)[\s,]+(\d{1,4})[a-zA-Z]?(?:\/\d+)?/u);
+  const loc = (s.match(/\b(raionul\s+[\p{L}-]+|Chi[sș]in[aă]u|B[aă]l[tț]i|Ialoveni|Durle[sș]ti|Codru|Stauceni|Str[aă]șeni|Orhei|Anenii Noi|Criuleni|Hînce[sș]ti|C[aă]u[sș]eni|Cahul|Ungheni|Soroca|Comrat|Tiraspol|Bender|Tighina)\b/iu) || [])[0];
+  if (m) { add(`${m[1].trim()} ${m[2]}${loc ? ', ' + loc : ''}`); add(`${m[1].trim()}${loc ? ', ' + loc : ''}`); }
+  // село: первое слово до «raionul»
+  const v = s.match(/([\p{L}-]{3,})\s*,?\s*raionul\s+([\p{L}-]+)/u);
+  if (v) { add(`${v[1]}, ${v[2]}`); add(v[1]); }
+  return out;
+}
+
+async function geocode(address, fallback) {
   const key = address.toLowerCase();
   if (geoCache.has(key)) return geoCache.get(key);
   let p = null; let src = '';
-  try { p = await viaMapMd(address); if (p) src = 'map.md'; } catch (e) { console.error('dispatch map.md:', e.message); }
-  if (!p) { try { p = await forwardGeocode(address); if (p) src = 'osm'; } catch (e) { console.error('dispatch osm:', e.message); } }
+  const vars = addrVariants(address);
+  for (const q of vars) {
+    try { p = await viaMapMd(q); if (p) { src = 'map.md'; break; } } catch (e) { console.error('dispatch map.md:', e.message); break; }
+  }
+  if (!p) {
+    for (const q of vars.slice(0, 4)) {
+      try { p = await forwardGeocode(q); if (p) { src = `osm${q === vars[0] ? '' : ' ~'}`; break; } } catch (e) { console.error('dispatch osm:', e.message); }
+    }
+  }
+  if (!p && fallback) { try { p = await fallback(); if (p) src = 'history'; } catch { /* */ } }
   const res = p ? { ...p, src } : null;
-  geoCache.set(key, res);
+  if (res || !fallback) geoCache.set(key, res);
   return res;
 }
 
@@ -227,6 +271,21 @@ export function initDispatch({ db, getSetting, audit, isAllowed, makeTasks }) {
     return set;
   }
 
+  /** Координаты прошлых выездов по телефону клиента (последние 8 цифр): точка, где техник закрыл акт, или адрес заявки. */
+  async function historyGeo() {
+    const map = new Map();
+    try {
+      const rows = (await db.query(`SELECT t.phone, v.geo_lat AS lat, v.geo_lon AS lon FROM visits v JOIN tasks t ON t.id = v.task_id
+        WHERE v.geo_lat IS NOT NULL AND v.geo_lon IS NOT NULL AND t.phone IS NOT NULL ORDER BY v.started_at DESC LIMIT 5000`)) || [];
+      const rows2 = (await db.query(`SELECT phone, dest_lat AS lat, dest_lon AS lon FROM tasks WHERE dest_lat IS NOT NULL AND phone IS NOT NULL ORDER BY created_at DESC LIMIT 5000`)) || [];
+      for (const r of [...rows, ...rows2]) {
+        const k = String(r.phone || '').replace(/\D/g, '').slice(-8);
+        if (k.length === 8 && !map.has(k)) map.set(k, { lat: Number(r.lat), lon: Number(r.lon), src: 'history' });
+      }
+    } catch (e) { console.error('dispatch history geo:', e.message); }
+    return map;
+  }
+
   /** Строит план и сохраняет. Возвращает {id, text, ok}. */
   async function buildPlan(arg, byTg) {
     const day = parseDay(arg);
@@ -237,7 +296,14 @@ export function initDispatch({ db, getSetting, audit, isAllowed, makeTasks }) {
     const office = ((await getSetting('quests_cfg', null)) || {}).office || {};
     const start = office.lat != null && office.lon != null ? { lat: Number(office.lat), lon: Number(office.lon) } : null;
     const notFound = [];
-    for (const r of rows) { r.geo = r.address ? await geocode(r.address) : null; if (!r.geo) notFound.push(r); }
+    const hist = await historyGeo();
+    const by8 = (ph) => { const k = String(ph || '').replace(/\D/g, '').slice(-8); return k.length === 8 ? hist.get(k) || null : null; };
+    for (const r of rows) {
+      const fb = async () => by8(r.phone) || by8(r.text);
+      r.geo = r.address ? await geocode(r.address, fb) : await fb();
+      if (r.geo && !r.geo.src) r.geo.src = 'history';
+      if (!r.geo) notFound.push(r);
+    }
     const night = await nightWorkers(day);
     const s = solve(rows, techs, { dur, start, night });
     const plan = { day: day.key, items: [] };
