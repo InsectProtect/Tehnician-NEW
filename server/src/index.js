@@ -7919,6 +7919,7 @@ server.listen(PORT, async () => {
   fixTasksOnce().catch((e) => console.error('fixTasksOnce:', e.message));
   fixTask402().catch((e) => console.error('fixTask402:', e.message));
   annNightOnce().catch((e) => console.error('annNightOnce:', e.message));
+  swapKbOnce().catch((e) => console.error('swapKbOnce:', e.message));
   closePosteiOnce().catch((e) => console.error('closePosteiOnce:', e.message));
 });
 
@@ -7940,6 +7941,19 @@ async function closePosteiOnce() {
   await r.handler({ params: { id: VID }, body: { payment: 'later', pay_note: 'по заявке 800 лей · закрыт офисом', early_reason: 'закрыт офисом' }, req: { headers: {} }, user: shapeUser(row), query: new URLSearchParams() });
   await audit({ id: 'bot', name: 'Офис' }, 'Выезд закрыт офисом', 'Str. Poștei 91 · заявка № 457', 'кнопка «Завершить» была выключена в быстром акте (исправлено в v129)');
   console.log('closePosteiOnce: done');
+}
+
+/** v149: разово дорисовать кнопку «🔄 Поменять специалиста» на уже висящих в группе активных заявках. */
+async function swapKbOnce() {
+  if (!botEnabled || await getSetting('swap_kb_v149', null)) return;
+  await setSetting('swap_kb_v149', { at: now() });
+  const rows = await db.query("SELECT * FROM tasks WHERE status IN ('new', 'in_progress') AND visit_id IS NULL AND confirm_id IS NOT NULL AND chat_id IS NOT NULL AND created_at > $1", [new Date(Date.now() - 30 * 864e5).toISOString()]);
+  let ok = 0;
+  for (const t of rows) {
+    try { await tgCall('editMessageReplyMarkup', { chat_id: t.chat_id, message_id: Number(t.confirm_id), reply_markup: taskKb(t) }); ok++; } catch { /* сообщение удалено или не изменилось */ }
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  console.log(`swapKbOnce: ${ok}/${rows.length}`);
 }
 
 async function annNightOnce() {
