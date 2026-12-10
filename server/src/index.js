@@ -4856,6 +4856,23 @@ route('POST', '/api/admin/bot-message', async ({ user, body }) => {
   return { ok: true, to: u.name, message_id: res?.message_id || null };
 }, { access: 'admin', pin: false });
 
+// v137: журнал помощника Claude — кто что спрашивал (для отчёта владельцу и журнала на компьютере). Только владелец.
+route('GET', '/api/admin/assistant-log', async ({ user, query }) => {
+  must(user.isOwner, 403, 'Только главный администратор');
+  const from = String(query?.from || new Date(Date.now() - 86400e3).toISOString());
+  const to = String(query?.to || new Date().toISOString());
+  const names = new Map((await db.query('SELECT tg_id, name FROM users')).map((u) => [String(u.tg_id), u.name]));
+  const chat = await db.query('SELECT tg_id, role, text, created_at FROM bot_chat WHERE created_at >= $1 AND created_at < $2 ORDER BY created_at', [from, to]);
+  const tasks = await db.query('SELECT by_tg, kind, status, result, created_at, decided_at, items FROM crm_task_plans WHERE created_at >= $1 AND created_at < $2 ORDER BY created_at', [from, to]).catch(() => []);
+  const disp = await db.query('SELECT by_tg, day, status, created_at, decided_at FROM dispatch_plans WHERE created_at >= $1 AND created_at < $2 ORDER BY created_at', [from, to]).catch(() => []);
+  return {
+    from, to,
+    messages: chat.map((r) => ({ at: r.created_at, tg_id: r.tg_id, name: names.get(String(r.tg_id)) || r.tg_id, role: r.role === 'user' ? 'вопрос' : 'ответ', text: r.text })),
+    task_plans: tasks.map((r) => ({ at: r.created_at, name: names.get(String(r.by_tg)) || r.by_tg, kind: r.kind, status: r.status, result: r.result, count: (() => { try { return JSON.parse(r.items || '[]').length; } catch { return 0; } })(), decided_at: r.decided_at })),
+    dispatch: disp.map((r) => ({ at: r.created_at, name: names.get(String(r.by_tg)) || r.by_tg, day: r.day, status: r.status, decided_at: r.decided_at })),
+  };
+}, { access: 'admin', pin: false });
+
 // Тест ежедневного обхода amoCRM (v124): только главный админ, сообщение — ему же; потом /cleanup.
 route('POST', '/api/admin/mgr-watch/test', async ({ user, body }) => {
   must(user.isOwner, 403, 'Только главный администратор');
