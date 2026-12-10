@@ -5813,7 +5813,7 @@ async function handleUpdate(u) {
   // v131: обычное сообщение офиса (admin/manager) в личке бота → отвечает помощник Claude
   if (c.type === 'private' && m.text && !text.startsWith('/') && !m.from?.is_bot && m.from?.id) {
     const [me] = await db.query("SELECT tg_id, name, role FROM users WHERE tg_id = $1 AND role IN ('admin', 'manager') AND status = 'active'", [String(m.from.id)]);
-    if (me) { await assistant.handle({ chatId: c.id, user: me, text, log }); return; }
+    if (me && await assistant.handle({ chatId: c.id, user: me, text, log })) return;
   }
 
   // сообщение в теме техника → заявка
