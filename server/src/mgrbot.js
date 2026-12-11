@@ -694,7 +694,15 @@ export async function runFlow({ getSetting, setSetting, force = false, dry = fal
     let st = (await getSetting('mgr_flow')) || {};
     if (st.day !== today) st = { day: today, added: 0, batches: 0, empty: false };
     const open = await userOpenToday(FLOW_USER);
-    if (open.length) return { open: open.length, skipped: 'has_open' };
+    if (open.length) {
+      // старые не сделаны — новых не ставим, но торопим: просроченные > 1 ч, не чаще раза в 2 ч
+      const late = open.filter((t) => t.complete_till < nowSec() - 3600);
+      if (late.length && !dry && (!st.nudged || Date.parse(st.nudged) < Date.now() - 2 * 3600e3)) {
+        st.nudged = new Date().toISOString(); await setSetting('mgr_flow', st);
+        await sendMessage(FLOW_TG, `⏰ Просрочено задач в amoCRM: <b>${late.length}</b> (открыто на сегодня — ${open.length}). Закройте их, пожалуйста, — как только все будут сделаны, я сразу добавлю следующих клиентов.`).catch(() => {});
+      }
+      return { open: open.length, late: late.length, skipped: 'has_open' };
+    }
     const left = FLOW_DAY_MAX - (st.added || 0);
     if (left <= 0) return { skipped: 'day_max', added: st.added };
     const watch = (await getSetting('mgr_watch')) || {};
