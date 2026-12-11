@@ -683,7 +683,47 @@ async function userOpenToday(userId) {
   return tasks.filter((t) => Number(t.responsible_user_id) === Number(userId));
 }
 
-export async function runFlow({ getSetting, setSetting, force = false, dry = false } = {}) {
+/** v164: кандидаты потока — по очереди договоры (±30 дн.), повторная обработка по графику (срок прошёл), новые обращения. */
+async function flowCandidates(state, limit) {
+  const open = await openTaskLeads();
+  const recent = state.leads || {};
+  const cut = ymd(nowSec() - 30 * DAY);
+  const ok = (id) => !open.has(id) && !(recent[id] && recent[id] >= cut);
+  const t0 = todayStart();
+  const leads = await pipelineLeads();
+  // договоры: последний договор клиента, истёк за 30 дней или кончается в ближайшие 30
+  const byClient = new Map();
+  for (const l of leads) {
+    const d = Number(fieldVal(l, F_CONTRACT)); if (!d) continue;
+    const key = firstContact(l) || `n:${cleanName(l.name).toLowerCase()}`;
+    const cur = byClient.get(key); if (!cur || d > cur.d) byClient.set(key, { d, lead: l });
+  }
+  const contracts = [...byClient.values()].filter((x) => x.d >= t0 - 30 * DAY && x.d <= t0 + 30 * DAY)
+    .map((x) => ({ lead: x.lead, kind: 'contract', price: Number(x.lead.price) || 0,
+      reason: x.d < t0 ? `Договор истёк ${fmtDate(x.d)} — продлить` : `Договор кончается ${fmtDate(x.d)} — продлить`,
+      say: 'Ваш договор заканчивается — продлеваем на год на тех же условиях? Сразу запишу на обработку.' }));
+  const repeat = (await repeatDue()).filter((d) => d.overdue >= 0 && d.overdue <= 365)
+    .map((d) => ({ lead: d.lead, kind: 'repeat', price: d.price, overdue: d.overdue,
+      reason: d.overdue === 0 ? `Сегодня срок повторной обработки (раз в ${d.per.label})` : `Повторная обработка по графику просрочена на ${d.overdue} дн. (раз в ${d.per.label})`,
+      say: 'Подошёл срок плановой обработки — чтобы вредители не вернулись. Какой день вам удобен на этой неделе?' }));
+  const fresh = (await watchCandidates()).filter((c) => c.kind === 'new');
+  const byPrice = (a, b) => b.price - a.price;
+  const queues = [contracts.sort(byPrice), repeat.sort((a, b) => b.price - a.price || a.overdue - b.overdue), fresh.sort(byPrice)];
+  const seen = new Set(); const out = [];
+  const idx = [0, 0, 0];
+  while (out.length < limit && queues.some((q, i) => idx[i] < q.length)) {
+    for (let i = 0; i < queues.length && out.length < limit; i++) {
+      while (idx[i] < queues[i].length) {
+        const c = queues[i][idx[i]++]; const id = c.lead.id;
+        if (seen.has(id) || !ok(id)) continue;
+        seen.add(id); out.push(c); break;
+      }
+    }
+  }
+  return out;
+}
+
+export async function runFlow({ getSetting, setSetting, force = false, dry = false, ignoreOpen = false } = {}) {
   if (flowRunning || !(await amoReady())) return { skipped: 'busy_or_no_amo' };
   const p = localParts(nowSec());
   const today = `${p.y}-${pad(p.m)}-${pad(p.d)}`;
@@ -693,7 +733,7 @@ export async function runFlow({ getSetting, setSetting, force = false, dry = fal
   try {
     let st = (await getSetting('mgr_flow')) || {};
     if (st.day !== today) st = { day: today, added: 0, batches: 0, empty: false };
-    const open = await userOpenToday(FLOW_USER);
+    const open = ignoreOpen && dry ? [] : await userOpenToday(FLOW_USER);
     if (open.length) {
       // старые не сделаны — новых не ставим, но торопим: просроченные > 1 ч, не чаще раза в 2 ч
       const late = open.filter((t) => t.complete_till < nowSec() - 3600);
@@ -706,7 +746,7 @@ export async function runFlow({ getSetting, setSetting, force = false, dry = fal
     const left = FLOW_DAY_MAX - (st.added || 0);
     if (left <= 0) return { skipped: 'day_max', added: st.added };
     const watch = (await getSetting('mgr_watch')) || {};
-    const picked = (await pickToday(watch)).slice(0, Math.min(FLOW_BATCH, left));
+    const picked = await flowCandidates(watch, Math.min(FLOW_BATCH, left));
     if (!picked.length) {
       if (!st.empty && !dry) {
         st.empty = true; await setSetting('mgr_flow', st);
@@ -715,7 +755,7 @@ export async function runFlow({ getSetting, setSetting, force = false, dry = fal
       return { picked: 0 };
     }
     const contacts = await contactsByIds(picked.map((c) => firstContact(c.lead)));
-    const html = watchMessage(picked, contacts, 'на сегодня').replace('🔔 <b>Не упустить клиентов</b>', '✅ Все задачи закрыты — <b>следующие клиенты</b>');
+    const html = watchMessage(picked, contacts, 'на сегодня').replace('🔔 <b>Не упустить клиентов</b>', '✅ Все задачи закрыты — <b>следующие клиенты</b>').replace(/ · ~0 лей/, '');
     if (dry) return { picked, html };
     const due = dayStart(p.y, p.m, p.d) + 18 * 3600;
     const payload = picked.map((c) => ({ entity_id: c.lead.id, entity_type: 'leads', task_type_id: 1, complete_till: due, responsible_user_id: FLOW_USER,

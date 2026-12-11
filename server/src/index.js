@@ -4954,7 +4954,7 @@ route('POST', '/api/admin/mgr-watch/test/cleanup', async ({ user, body }) => {
 // v163: «поток» задач Ирине — предпросмотр (dry) или запуск сейчас (force), только главный админ.
 route('POST', '/api/admin/mgr-flow/run', async ({ user, body }) => {
   must(user.isOwner, 403, 'Только главный администратор');
-  const r = await runFlow({ getSetting, setSetting, force: true, dry: body?.dry !== false });
+  const r = await runFlow({ getSetting, setSetting, force: true, dry: body?.dry !== false, ignoreOpen: Boolean(body?.ignore_open) });
   return { ...r, picked: Array.isArray(r.picked) ? r.picked.length : r.picked, state: await getSetting('mgr_flow') };
 }, { access: 'admin', pin: false });
 
