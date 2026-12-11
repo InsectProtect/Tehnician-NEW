@@ -38,7 +38,7 @@ import { looksLikeTask, parseTask, staffKeys, TASK_TEMPLATE, zonedIso } from './
 import { editMessage, answerCallback, deleteMessage } from './tgbot.js';
 import { storageOn, uploadMaxBytes, objectKey, headObject, getObject, deleteObject, objectUrl, presign } from './storage.js';
 import { buildRecommendations, PESTS_BY_PROCEDURE } from './recs.js';
-import { handleMgrCommand, initMgrWatch, watchTest, watchTestCleanup, amoPing } from './mgrbot.js';
+import { handleMgrCommand, initMgrWatch, watchTest, watchTestCleanup, amoPing, runFlow } from './mgrbot.js';
 import { initAssistant, assistantAllowed } from './assistant.js';
 import { initDispatch } from './dispatch.js';
 import { initDirector } from './director.js';
@@ -4949,6 +4949,13 @@ route('POST', '/api/admin/mgr-watch/test', async ({ user, body }) => {
 route('POST', '/api/admin/mgr-watch/test/cleanup', async ({ user, body }) => {
   must(user.isOwner, 403, 'Только главный администратор');
   return watchTestCleanup({ toTg: user.id, task_ids: body?.task_ids || [], message_ids: body?.message_ids || [] });
+}, { access: 'admin', pin: false });
+
+// v163: «поток» задач Ирине — предпросмотр (dry) или запуск сейчас (force), только главный админ.
+route('POST', '/api/admin/mgr-flow/run', async ({ user, body }) => {
+  must(user.isOwner, 403, 'Только главный администратор');
+  const r = await runFlow({ getSetting, setSetting, force: true, dry: body?.dry !== false });
+  return { ...r, picked: Array.isArray(r.picked) ? r.picked.length : r.picked, state: await getSetting('mgr_flow') };
 }, { access: 'admin', pin: false });
 
 // ---------- Telegram webhook ----------

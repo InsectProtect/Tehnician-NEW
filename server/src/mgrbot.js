@@ -663,9 +663,73 @@ export async function watchTestCleanup({ toTg, task_ids = [], message_ids = [] }
   return { closed, deleted };
 }
 
+// ---------- v163: «поток» для Ирины — пн–сб 9:00–18:00, каждые 10 мин: все её задачи на сегодня закрыты → сразу следующие ----------
+// env: FLOW=off — выключить; FLOW_USER (amo id, по умолч. Ирина 12398722); FLOW_TG (кому писать, по умолч. 6517394548);
+// FLOW_BATCH (5 за раз); FLOW_DAY_MAX (30 в день); FLOW_FROM/FLOW_TO (9/18). Состояние — setting `mgr_flow` {day, added, batches, empty}.
+const FLOW_ON = String(process.env.FLOW || 'on') !== 'off';
+const FLOW_USER = Number(process.env.FLOW_USER || 12398722);
+const FLOW_TG = String(process.env.FLOW_TG || '6517394548');
+const FLOW_BATCH = Number(process.env.FLOW_BATCH || 5);
+const FLOW_DAY_MAX = Number(process.env.FLOW_DAY_MAX || 30);
+const FLOW_FROM = Number(process.env.FLOW_FROM || 9);
+const FLOW_TO = Number(process.env.FLOW_TO || 18);
+let flowRunning = false;
+
+/** Открытые задачи пользователя со сроком до конца сегодня (просроченные + сегодняшние). */
+async function userOpenToday(userId) {
+  const p = localParts(nowSec());
+  const end = dayStart(p.y, p.m, p.d) + DAY - 1;
+  const tasks = await all(`/tasks?filter[is_completed]=0&filter[responsible_user_id]=${userId}&filter[complete_till][to]=${end}`, 'tasks', 10);
+  return tasks.filter((t) => Number(t.responsible_user_id) === Number(userId));
+}
+
+export async function runFlow({ getSetting, setSetting, force = false, dry = false } = {}) {
+  if (flowRunning || !(await amoReady())) return { skipped: 'busy_or_no_amo' };
+  const p = localParts(nowSec());
+  const today = `${p.y}-${pad(p.m)}-${pad(p.d)}`;
+  const sunday = new Date(Date.UTC(p.y, p.m - 1, p.d)).getUTCDay() === 0;
+  if (!force && (!FLOW_ON || sunday || p.hh < FLOW_FROM || p.hh >= FLOW_TO)) return { skipped: 'off_hours' };
+  flowRunning = true;
+  try {
+    let st = (await getSetting('mgr_flow')) || {};
+    if (st.day !== today) st = { day: today, added: 0, batches: 0, empty: false };
+    const open = await userOpenToday(FLOW_USER);
+    if (open.length) return { open: open.length, skipped: 'has_open' };
+    const left = FLOW_DAY_MAX - (st.added || 0);
+    if (left <= 0) return { skipped: 'day_max', added: st.added };
+    const watch = (await getSetting('mgr_watch')) || {};
+    const picked = (await pickToday(watch)).slice(0, Math.min(FLOW_BATCH, left));
+    if (!picked.length) {
+      if (!st.empty && !dry) {
+        st.empty = true; await setSetting('mgr_flow', st);
+        await sendMessage(FLOW_TG, '✅ Все задачи на сегодня закрыты. Новых клиентов для звонка сейчас нет — проверю ещё через 10 минут.').catch(() => {});
+      }
+      return { picked: 0 };
+    }
+    const contacts = await contactsByIds(picked.map((c) => firstContact(c.lead)));
+    const html = watchMessage(picked, contacts, 'на сегодня').replace('🔔 <b>Не упустить клиентов</b>', '✅ Все задачи закрыты — <b>следующие клиенты</b>');
+    if (dry) return { picked, html };
+    const due = dayStart(p.y, p.m, p.d) + 18 * 3600;
+    const payload = picked.map((c) => ({ entity_id: c.lead.id, entity_type: 'leads', task_type_id: 1, complete_till: due, responsible_user_id: FLOW_USER,
+      text: `${c.reason}. ${c.price ? `≈${lei(c.price)}. ` : ''}Что сказать: «${c.say}» ${CLOSE_RULE}` }));
+    const r = await amoPost('/tasks', payload);
+    const ids = (r?._embedded?.tasks || []).map((t) => t.id);
+    const leadsMark = { ...(watch.leads || {}) };
+    for (const c of picked) leadsMark[c.lead.id] = today;
+    await setSetting('mgr_watch', { ...watch, leads: leadsMark });
+    st = { ...st, added: (st.added || 0) + ids.length, batches: (st.batches || 0) + 1, empty: false, last: new Date().toISOString() };
+    await setSetting('mgr_flow', st);
+    await sendLong(FLOW_TG, html).catch((e) => console.error('flow send', e.message));
+    return { picked: picked.length, tasks: ids.length, added_today: st.added };
+  } finally {
+    flowRunning = false;
+  }
+}
+
 export function initMgrWatch(ctx) {
   getSettingRef = ctx.getSetting;
   setInterval(() => { runWatch(ctx).catch((e) => console.error('mgr watch:', e.message)); }, 5 * 60000).unref?.();
+  setInterval(() => { runFlow(ctx).catch((e) => console.error('mgr flow:', e.message)); }, 10 * 60000).unref?.();
   return {
     /** /obhod — показать, кого обход выберет сейчас (без задач и рассылки). */
     async preview(chatId) {
