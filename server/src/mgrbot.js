@@ -719,7 +719,7 @@ async function docContractQueue(db) {
   const latest = new Map();
   for (const r of all) { const k = key(r.client); if (k.length >= 3 && (!latest.has(k) || r.until > latest.get(k))) latest.set(k, r.until); }
   const seen = new Set();
-  const rows = all.filter((r) => r.until >= from && r.until <= to).sort((a, b) => (a.until < b.until ? 1 : -1))
+  const rows = all.filter((r) => r.until >= from && r.until <= to && !/тестов|\btest/i.test(r.client)).sort((a, b) => (a.until < b.until ? 1 : -1))
     .filter((r) => { const k = key(r.client); if (k.length >= 3) { if (latest.get(k) > r.until || seen.has(k)) return false; seen.add(k); } return true; })
     .sort((a, b) => (a.until < b.until ? -1 : 1));
   const today = ymd(nowSec());
