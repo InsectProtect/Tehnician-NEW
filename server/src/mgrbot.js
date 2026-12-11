@@ -741,11 +741,20 @@ async function docContractQueue(db) {
     say: 'Ваш договор заканчивается — продлеваем на год на тех же условиях? Сразу запишу на обработку.' }));
 }
 /** v164: кандидаты потока — по очереди договоры (±30 дн.), повторная обработка по графику (срок прошёл), новые обращения. */
+/** v168: сделки, по которым за N дней кто-либо ставил/менял задачу (в т.ч. уже закрытую) — повторно не ставим. */
+async function recentTaskLeads(days = 30) {
+  const from = nowSec() - days * DAY;
+  const tasks = await all(`/tasks?filter[entity_type]=leads&filter[updated_at][from]=${from}`, 'tasks', 40).catch((e) => { console.error('recent tasks', e.message); return null; });
+  return tasks ? new Set(tasks.map((t) => t.entity_id)) : null;
+}
 async function flowCandidates(state, limit, db = null) {
   const open = await openTaskLeads();
+  const touched = await recentTaskLeads(30);
+  if (!touched) throw new Error('не удалось проверить прошлые задачи amoCRM — новых не ставлю, чтобы не было дублей');
   const recent = state.leads || {};
   const cut = ymd(nowSec() - 30 * DAY);
-  const ok = (id) => !open.has(id) && !(recent[id] && recent[id] >= cut);
+  const marked = (k) => recent[k] && recent[k] >= cut;
+  const ok = (l) => !open.has(l.id) && !touched.has(l.id) && !marked(l.id) && !(firstContact(l) && marked(`c${firstContact(l)}`));
   const t0 = todayStart();
   const leads = await pipelineLeads();
   // договоры: последний договор клиента, истёк за 30 дней или кончается в ближайшие 30
@@ -772,9 +781,10 @@ async function flowCandidates(state, limit, db = null) {
   while (out.length < limit && queues.some((q, i) => idx[i] < q.length)) {
     for (let i = 0; i < queues.length && out.length < limit; i++) {
       while (idx[i] < queues[i].length) {
-        const c = queues[i][idx[i]++]; const id = c.lead.id;
-        if (seen.has(id) || !ok(id)) continue;
-        seen.add(id); out.push(c); break;
+        const c = queues[i][idx[i]++]; const id = c.lead.id; const cid = firstContact(c.lead);
+        // один клиент — одна задача: по сделке и по контакту
+        if (seen.has(id) || (cid && seen.has(`c${cid}`)) || !ok(c.lead)) continue;
+        seen.add(id); if (cid) seen.add(`c${cid}`); out.push(c); break;
       }
     }
   }
@@ -822,7 +832,7 @@ export async function runFlow({ db = null, getSetting, setSetting, force = false
     const r = await amoPost('/tasks', payload);
     const ids = (r?._embedded?.tasks || []).map((t) => t.id);
     const leadsMark = { ...(watch.leads || {}) };
-    for (const c of picked) leadsMark[c.lead.id] = today;
+    for (const c of picked) { leadsMark[c.lead.id] = today; if (firstContact(c.lead)) leadsMark[`c${firstContact(c.lead)}`] = today; }
     await setSetting('mgr_watch', { ...watch, leads: leadsMark });
     st = { ...st, added: (st.added || 0) + ids.length, batches: (st.batches || 0) + 1, empty: false, last: new Date().toISOString() };
     await setSetting('mgr_flow', st);
