@@ -781,6 +781,7 @@ async function flowCandidates(state, limit, db = null) {
   return out;
 }
 
+const FLOW_REFILL_AT = Number(process.env.FLOW_REFILL_AT ?? 2);
 export async function runFlow({ db = null, getSetting, setSetting, force = false, dry = false, ignoreOpen = false } = {}) {
   if (flowRunning || !(await amoReady())) return { skipped: 'busy_or_no_amo' };
   const p = localParts(nowSec());
@@ -792,28 +793,28 @@ export async function runFlow({ db = null, getSetting, setSetting, force = false
     let st = (await getSetting('mgr_flow')) || {};
     if (st.day !== today) st = { day: today, added: 0, batches: 0, empty: false };
     const open = ignoreOpen && dry ? [] : await userOpenToday(FLOW_USER);
-    if (open.length) {
-      // старые не сделаны — новых не ставим, но торопим: просроченные > 1 ч, не чаще раза в 2 ч
-      const late = open.filter((t) => t.complete_till < nowSec() - 3600);
+    const late = open.filter((t) => t.complete_till < nowSec() - 3600);
+    // v167: новых добавляем, когда закрыта большая часть (открыто ≤ FLOW_REFILL_AT) и нет просроченных > 1 ч
+    if (late.length || open.length > FLOW_REFILL_AT) {
       if (late.length && !dry && (!st.nudged || Date.parse(st.nudged) < Date.now() - 2 * 3600e3)) {
         st.nudged = new Date().toISOString(); await setSetting('mgr_flow', st);
-        await sendMessage(FLOW_TG, `⏰ Просрочено задач в amoCRM: <b>${late.length}</b> (открыто на сегодня — ${open.length}). Закройте их, пожалуйста, — как только все будут сделаны, я сразу добавлю следующих клиентов.`).catch(() => {});
+        await sendMessage(FLOW_TG, `⏰ Просрочено задач в amoCRM: <b>${late.length}</b> (открыто на сегодня — ${open.length}). Закройте их, пожалуйста, — как только большая часть будет сделана, я сразу добавлю следующих клиентов.`).catch(() => {});
       }
-      return { open: open.length, late: late.length, skipped: 'has_open' };
+      return { open: open.length, late: late.length, skipped: late.length ? 'late' : 'has_open' };
     }
     const left = FLOW_DAY_MAX - (st.added || 0);
     if (left <= 0) return { skipped: 'day_max', added: st.added };
     const watch = (await getSetting('mgr_watch')) || {};
-    const picked = await flowCandidates(watch, Math.min(FLOW_BATCH, left), db);
+    const picked = await flowCandidates(watch, Math.min(Math.max(1, FLOW_BATCH - open.length), left), db);
     if (!picked.length) {
       if (!st.empty && !dry) {
         st.empty = true; await setSetting('mgr_flow', st);
-        await sendMessage(FLOW_TG, '✅ Все задачи на сегодня закрыты. Новых клиентов для звонка сейчас нет — проверю ещё через 10 минут.').catch(() => {});
+        await sendMessage(FLOW_TG, 'Новых клиентов для звонка сейчас нет — проверю ещё через 10 минут.').catch(() => {});
       }
       return { picked: 0 };
     }
     const contacts = await contactsByIds(picked.map((c) => firstContact(c.lead)));
-    const html = watchMessage(picked, contacts, 'на сегодня').replace('🔔 <b>Не упустить клиентов</b>', '✅ Все задачи закрыты — <b>следующие клиенты</b>').replace(/ · ~0 лей/, '');
+    const html = watchMessage(picked, contacts, 'на сегодня').replace('🔔 <b>Не упустить клиентов</b>', open.length ? `👍 Большая часть закрыта (осталось ${open.length}) — <b>следующие клиенты</b>` : '✅ Все задачи закрыты — <b>следующие клиенты</b>').replace(/ · ~0 лей/, '');
     if (dry) return { picked, html };
     const due = dayStart(p.y, p.m, p.d) + 18 * 3600;
     const payload = picked.map((c) => ({ entity_id: c.lead.id, entity_type: 'leads', task_type_id: 1, complete_till: due, responsible_user_id: FLOW_USER,
