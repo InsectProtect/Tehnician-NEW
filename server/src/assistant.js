@@ -152,7 +152,7 @@ export function initAssistant({ db, audit, dispatch, director, visit, getSetting
     const opts = named ? [named] : suggest.filter((x) => !x.busy).slice(0, 3).map((x) => ({ tg: x.tg, name: x.name }));
     await db.query('INSERT INTO asst_pending (id, tg_id, chat_id, kind, payload, status, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)', [id, String(ctx.tg), String(ctx.chatId), 'visit', JSON.stringify({ text, opts }), 'new', new Date().toISOString()]);
     const sug = !named && suggest.length ? ['', '🧭 Кому удобнее (по маршруту дня и занятости):', ...suggest.slice(0, 4).map((x) => `• ${first(x.name)} — ${x.busy ? 'занят в это время' : x.extra != null ? `+${Math.round(x.extra)} км к маршруту${x.near ? ` (рядом: ${x.near})` : ''}` : x.count ? `${x.count} заявок в этот день` : 'свободен, заявок в этот день нет'}`)] : [];
-    const L = [`🚐 Выезд${input.fromSheet ? ' из таблицы «Ip 2026»' : ''}${named ? ` → ${first(named.name)}` : ''}:`, '',
+    const L = [`🚐 ${input.auto ? 'Диспетчер: новый выезд в таблице «Ip 2026» без техника' : `Выезд${input.fromSheet ? ' из таблицы «Ip 2026»' : ''}`}${named ? ` → ${first(named.name)}` : ''}:`, '',
       p.company ? `Клиент: ${p.company}` : '', `Адрес: ${p.address || '—'}`, `Телефон: ${p.phone || '—'}`, `Когда: ${date || 'дата не распознана'}${time ? ` ${time}` : ''}`,
       pests ? `Вредитель/цена: ${pests}` : '', p.comment ? `Комментарий: ${p.comment}` : '',
       ...(dup ? ['', `⚠️ Похожая заявка уже есть в приложении: ${dup}`] : []),
@@ -826,5 +826,13 @@ export function initAssistant({ db, audit, dispatch, director, visit, getSetting
     return true;
   }
 
-  return { handle, handleVoice, onCallback, journalMarkdown, dailyReport, queueList, queueAnswer, dayData };
+  /** v162: диспетчер — новая строка «Ip 2026» без техника → карточка с подбором и кнопками в чат DISPATCH_TO (по умолч. Ирина). */
+  async function proposeFromSheet(r, dayKey) {
+    const to = String(process.env.DISPATCH_TO || '6517394548').split(',').map((x) => x.trim()).filter(Boolean);
+    for (const chat of to) {
+      const ctx = { chatId: chat, tg: chat, planSent: false };
+      await visitFor({ text: `${dayKey.slice(0, 5)} ${/^\d{1,2}:\d{2}$/.test(r.time) ? r.time : ''}\n${r.text}\n${r.pests || ''}\n${r.phone || ''}`, fromSheet: true, auto: true }, ctx);
+    }
+  }
+  return { proposeFromSheet, handle, handleVoice, onCallback, journalMarkdown, dailyReport, queueList, queueAnswer, dayData };
 }

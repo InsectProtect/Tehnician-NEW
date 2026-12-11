@@ -5076,6 +5076,8 @@ const assistant = initAssistant({ db, audit, dispatch, director, getSetting, set
     const f = jobFields({ title, descr: descr || '', due_at: due_at || null, due_time: due_time || '', points: 0, penalty: 0 });
     return createJobFor(author, u, f);
   } });
+// v162: диспетчер пн–сб — новые выезды из таблицы без техника → карточка Ирине
+watch.setSheetHook((row, day) => assistant.proposeFromSheet(row, day));
 // «Мой авто»: машина, заправки, ТО, фотопроверки с ИИ — server/src/car.js
 const car = initCar({ db, route, must, str, uid, now, getSetting, setSetting, audit, awardXp, publicBase, TZN, addNotification });
 /** Всё о выполненном выезде для CRM: текст для примечания + данные клиента, станции, замечания с фото, ссылки на PDF. */

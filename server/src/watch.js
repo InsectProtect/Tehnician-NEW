@@ -54,16 +54,18 @@ export function initWatch({ db, route, must, getSetting, setSetting, audit, publ
   const nowIso = () => new Date().toISOString();
   let running = false;
 
+  let sheetHook = null; // v162: диспетчер — новая строка таблицы без техника → карточка Ирине
+  const DISPATCH_HOURS = () => { const m = String(process.env.DISPATCH_HOURS || '7-22').match(/^(\d+)-(\d+)$/); return m ? [Number(m[1]), Number(m[2])] : [7, 22]; };
   async function addEvents(list, baseline) {
-    let n = 0;
+    let n = 0; const added = [];
     for (const e of list) {
       const [ex] = await db.query('SELECT key FROM watch_events WHERE key = $1', [e.key]);
       if (ex) continue;
       await db.query('INSERT INTO watch_events (key, id, kind, src, text, created_at, sent_at) VALUES ($1,$2,$3,$4,$5,$6,$7)',
         [e.key, crypto.randomUUID().slice(0, 10), e.kind || 'info', e.src || '', String(e.text).slice(0, 900), nowIso(), baseline ? 'baseline' : null]);
-      n += 1;
+      n += 1; added.push(e);
     }
-    return n;
+    return { n, added };
   }
 
   // ---------- таблица «Ip 2026» ----------
@@ -75,7 +77,7 @@ export function initWatch({ db, route, must, getSetting, setSetting, audit, publ
       const prev = state.sheet?.[d.day];
       if (prev) {
         const was = new Set(prev.map((x) => x.k)); const now = new Set(rows.map((x) => x.k));
-        for (const r of rows) if (!was.has(r.k)) ev.push({ key: `sheet:add:${d.day}:${r.k}`, kind: 'sheet', src: 'sheet', text: `📋 В таблицу на ${d.day} добавлен выезд: ${r.time} — ${r.text.slice(0, 160)}${r.tech ? ` — ${r.tech}` : ' — техник не указан'}` });
+        for (const r of rows) if (!was.has(r.k)) ev.push({ row: r, day: d.day, key: `sheet:add:${d.day}:${r.k}`, kind: 'sheet', src: 'sheet', text: `📋 В таблицу на ${d.day} добавлен выезд: ${r.time} — ${r.text.slice(0, 160)}${r.tech ? ` — ${r.tech}` : ' — техник не указан'}` });
         for (const r of prev) if (!now.has(r.k)) ev.push({ key: `sheet:del:${d.day}:${r.k}`, kind: 'info', src: 'sheet', text: `📋 Из таблицы на ${d.day} убран/изменён выезд: ${r.time} — ${String(r.text || '').slice(0, 160)}` });
       }
       state.sheet = { ...(state.sheet || {}), [d.day]: rows.map((r) => ({ k: r.k, time: r.time, text: r.text.slice(0, 200) })) };
@@ -144,7 +146,12 @@ export function initWatch({ db, route, must, getSetting, setSetting, audit, publ
       try { all.push(...(await sheetEvents(state))); } catch (e) { errors.push(`таблица: ${e.message}`); }
       try { await pbxPull(); } catch (e) { errors.push(`АТС API: ${e.message}`); }
       try { all.push(...(await pbxEvents())); } catch (e) { errors.push(`АТС: ${e.message}`); }
-      const added = await addEvents(all, baseline);
+      const { n: added, added: fresh } = await addEvents(all, baseline);
+      // диспетчер: пн–сб в рабочие часы — новые выезды без техника сразу с подбором
+      const t = lp(); const wd = new Date().toLocaleDateString('en-US', { timeZone: TZ, weekday: 'short' }); const [ha, hb] = DISPATCH_HOURS();
+      if (sheetHook && !baseline && wd !== 'Sun' && t.h >= ha && t.h < hb) {
+        for (const e of fresh.filter((x) => x.row && !x.row.tech)) await sheetHook(e.row, e.day).catch((er) => console.error('dispatch hook', er.message));
+      }
       state.base = state.base || nowIso(); state.last = nowIso(); state.errors = errors;
       await setSetting('watch_state', state);
       await deliver(force);
@@ -227,5 +234,5 @@ export function initWatch({ db, route, must, getSetting, setSetting, audit, publ
   }, { access: 'admin', pin: false });
 
   setTimeout(() => { check().catch((e) => console.error('watch', e)); setInterval(() => check().catch((e) => console.error('watch', e)), EVERY * 60e3); }, 90e3);
-  return { check, onCallback, digest };
+  return { check, onCallback, digest, setSheetHook: (fn) => { sheetHook = fn; } };
 }
