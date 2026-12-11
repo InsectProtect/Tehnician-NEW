@@ -5066,7 +5066,7 @@ const director = initDirector({ db, route, must, getSetting, setSetting, audit, 
     must(u && u.role !== 'admin', 400, 'Поручения ставятся сотрудникам');
     return createJobFor(author, u, jobFields({ title: f.title, descr: f.descr || '', due_at: f.due_at || null, due_time: f.due_time || '', points: 0, penalty: 0 }));
   } });
-const assistant = initAssistant({ db, audit, dispatch, director, getSetting, setSetting, visit: { preview: visitPreview },
+const assistant = initAssistant({ db, audit, dispatch, director, getSetting, setSetting, visit: { preview: visitPreview, create: visitCreate },
   linkFor: (ym) => (publicBase() ? `${publicBase()}/r/asst/${ym}.md?${signLink(`asst:${ym}`, 3600 * 24 * 60)}` : null),
   // v143: поручение сотруднику от помощника (Ирина: «дай задачу Раду — привези воды»)
   createJob: async (author, tg, { title, descr, due_at, due_time }) => {
@@ -6782,7 +6782,21 @@ async function tasksFromPlan(plan, who, techs) {
 async function visitPreview(text) {
   const parsed = parseTask(String(text || ''), new Date(), await parseOpts()) || {};
   const dup = parsed.address || parsed.phone ? await findDupTask({ ...parsed, company: parsed.company || '' }).catch(() => null) : null;
-  return { parsed, dup: dup ? `№ ${dup.task.task_no} (${dup.why})` : '' };
+  let suggest = [];
+  if (parsed.planned_at && parsed.has_time) suggest = await geoAssign.suggestFor({ planned_at: parsed.planned_at, address: parsed.address || '', company_name: parsed.company || '', phone: parsed.phone || '' }).catch(() => []);
+  return { parsed, dup: dup ? `№ ${dup.task.task_no} (${dup.why})` : '', suggest };
+}
+/** v159: заявка, пришедшая в течение дня, — сразу технику (в его тему в группе и в бот), минуя таблицу. */
+async function visitCreate(who, techTg, text) {
+  const parsed = parseTask(String(text || ''), new Date(), await parseOpts()) || {};
+  parsed.company = parsed.company || ''; parsed.address = parsed.address || ''; parsed.phone = parsed.phone || '';
+  parsed.pests = parsed.pests || []; parsed.comment = parsed.comment || '';
+  const binds = await topicBindings();
+  const key = Object.keys(binds).find((k) => String(binds[k]) === String(techTg));
+  const [chatId, thread] = key ? key.split(':') : [null, null];
+  const ct = await createTask({ parsed, tech: String(techTg), chatId, threadId: thread && thread !== '0' ? thread : null, messageId: null, author: `Помощник (${who.name || 'офис'})`, authorId: String(who.id), trusted: true });
+  if (!ct) throw new Error('техник не найден');
+  return ct;
 }
 
 async function findDupTask(p, { excludeId = null } = {}) {

@@ -7,6 +7,8 @@
 // ====================================================================================================
 
 const ROAD = 1.3;
+// v159: выездные техники — только Раду и Артём (env FIELD_TECHS, tg через запятую)
+export const FIELD_TECHS = () => String(process.env.FIELD_TECHS || '8268252360,7149937806').split(',').map((x) => x.trim()).filter(Boolean);
 const BUSY_MIN = 60; // ближе часа к другой заявке — занят
 
 export function distKm(a, b) {
@@ -67,7 +69,7 @@ export function initGeoAssign(ctx) {
       return;
     }
     if (team.length) return; // командные заявки не перекидываем
-    const users = await db.query("SELECT tg_id, name FROM users WHERE status = 'active' AND role IN ('tech', 'specialist') AND name NOT IN ('Test', 'test')");
+    const users = (await db.query("SELECT tg_id, name FROM users WHERE status = 'active' AND role IN ('tech', 'specialist') AND name NOT IN ('Test', 'test')")).filter((u) => FIELD_TECHS().includes(String(u.tg_id)));
     const res = [];
     for (const u of users) res.push({ u, ...(await extraFor(String(u.tg_id), t, dest)) });
     const cur = res.find((r) => String(r.u.tg_id) === String(t.tech_tg_id));
@@ -111,5 +113,22 @@ export function initGeoAssign(ctx) {
     return `Передано ${first(u.name)}`;
   }
 
-  return { onTaskCreated, onCallback };
+  /** v159: кому отдать новую заявку (ещё не созданную): t = {planned_at, address, company_name, phone}. Лучшие — первые. */
+  async function suggestFor(t) {
+    if (!t?.planned_at) return [];
+    const dest = await taskDest({ id: '__new__', ...t }).catch(() => null);
+    const users = (await db.query("SELECT tg_id, name FROM users WHERE status = 'active' AND role IN ('tech', 'specialist') AND name NOT IN ('Test', 'test')")).filter((u) => FIELD_TECHS().includes(String(u.tg_id)));
+    const res = [];
+    for (const u of users) {
+      const r = dest ? await extraFor(String(u.tg_id), { id: '__new__', ...t }, dest) : await (async () => {
+        const at = new Date(t.planned_at).getTime();
+        const rows = (await db.query("SELECT planned_at FROM tasks WHERE has_time = 1 AND planned_at IS NOT NULL AND status IN ('new','pending','open','in_progress','done') AND (tech_tg_id = $1 OR team LIKE $2)", [String(u.tg_id), `%${u.tg_id}%`])).filter((x) => dayOf(x.planned_at) === dayOf(t.planned_at));
+        return rows.some((x) => Math.abs(new Date(x.planned_at).getTime() - at) < BUSY_MIN * 60000) ? { busy: true } : { extra: null, count: rows.length };
+      })();
+      res.push({ tg: String(u.tg_id), name: u.name, busy: Boolean(r.busy), extra: r.extra ?? null, count: r.count ?? 0, near: r.near ? `${hm(r.near.t.planned_at)} ${where(r.near.t).slice(0, 28)} — ${r.near.km.toFixed(1).replace('.', ',')} км` : '' });
+    }
+    return res.sort((a, b) => (a.busy - b.busy) || ((a.extra ?? 999) - (b.extra ?? 999)) || (a.count - b.count));
+  }
+
+  return { onTaskCreated, onCallback, suggestFor };
 }
