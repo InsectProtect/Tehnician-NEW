@@ -4958,12 +4958,10 @@ route('POST', '/api/admin/mgr-flow/run', async ({ user, body }) => {
   return { ...r, picked: Array.isArray(r.picked) ? r.picked.length : r.picked, state: await getSetting('mgr_flow') };
 }, { access: 'admin', pin: false });
 
-// v165: договоры из Google Документов («valabil până la») — загрузка списка (владелец, pin:false; шлёт расписание Claude на компьютере)
-route('POST', '/api/admin/contract-docs', async ({ user, body }) => {
-  must(user.isOwner, 403, 'Только главный администратор');
-  const items = Array.isArray(body?.items) ? body.items.slice(0, 2000) : [];
+// v165: договоры из Google Документов («valabil până la») — загрузка списка
+async function saveContractDocs(items) {
   const now = new Date().toISOString(); let saved = 0;
-  for (const it of items) {
+  for (const it of (Array.isArray(items) ? items : []).slice(0, 3000)) {
     const id = String(it.id || it.doc_id || '').slice(0, 80); const until = String(it.until || '').slice(0, 10);
     if (!id || !/^\d{4}-\d{2}-\d{2}$/.test(until)) continue;
     const prev = (await db.query('SELECT doc_id, until, client FROM contract_docs WHERE doc_id = ?', [id]))[0];
@@ -4975,16 +4973,30 @@ route('POST', '/api/admin/contract-docs', async ({ user, body }) => {
     saved++;
   }
   const total = (await db.query('SELECT COUNT(*) AS n FROM contract_docs'))[0]?.n || 0;
-  if (saved) await audit(user, 'Договоры из документов', `${saved} шт.`).catch?.(() => {});
+  await setSetting('contract_docs_sync', { at: now, saved, total });
   return { saved, total };
+}
+async function contractHookToken() {
+  let t = await getSetting('contract_hook');
+  if (!t) { t = crypto.randomBytes(18).toString('base64url'); await setSetting('contract_hook', t); }
+  return t;
+}
+route('POST', '/api/admin/contract-docs', async ({ user, body }) => {
+  must(user.isOwner, 403, 'Только главный администратор');
+  return saveContractDocs(body?.items);
 }, { access: 'admin', pin: false });
+// Вебхук для сбора с компьютера владельца: страница docs.google.com шлёт text/plain JSON без заголовков (без CORS-предзапроса).
+route('POST', '/api/hooks/contracts/:token', async ({ params, body }) => {
+  must(params.token && params.token === (await getSetting('contract_hook')), 403, 'forbidden');
+  return saveContractDocs(body?.items);
+}, { access: 'public' });
 route('GET', '/api/admin/contract-docs', async ({ user, query }) => {
   must(user.isOwner, 403, 'Только главный администратор');
   const days = Math.min(365, Number(query.get('days')) || 60);
   const t = new Date(); const from = new Date(t.getTime() - 30 * 864e5).toISOString().slice(0, 10); const to = new Date(t.getTime() + days * 864e5).toISOString().slice(0, 10);
   const rows = await db.query('SELECT * FROM contract_docs WHERE until >= ? AND until <= ? ORDER BY until', [from, to]);
   const total = (await db.query('SELECT COUNT(*) AS n FROM contract_docs'))[0]?.n || 0;
-  return { total, items: rows };
+  return { total, last_sync: await getSetting('contract_docs_sync'), hook: `/api/hooks/contracts/${await contractHookToken()}`, items: rows };
 }, { access: 'admin', pin: false });
 
 // ---------- Telegram webhook ----------
