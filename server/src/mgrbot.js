@@ -674,3 +674,65 @@ export function initMgrWatch(ctx) {
     },
   };
 }
+
+// ---------- v154: снимок продаж для ИИ-директора (director.js). Только чтение. ----------
+const F_LOSS = Number(process.env.AMO_FIELD_LOSS || 862569);
+let usersCache = null;
+async function amoUsers() {
+  if (usersCache && Date.now() - usersCache.at < 3600e3) return usersCache.map;
+  const r = await all('/users', 'users', 5).catch(() => []);
+  usersCache = { at: Date.now(), map: new Map(r.map((u) => [u.id, u.name])) };
+  return usersCache.map;
+}
+async function allStatuses() {
+  const r = await amoGet('/leads/pipelines').catch(() => null);
+  const m = new Map();
+  for (const p of r?._embedded?.pipelines || []) for (const s of p._embedded?.statuses || []) m.set(`${p.id}:${s.id}`, `${p.name} → ${s.name}`);
+  return m;
+}
+/** Текст: выручка месяца по закрытым «успешно», отказы по причинам, воронка по этапам, зависшие и забытые сделки. Ссылки — с id сделки. */
+export async function salesSnapshot() {
+  const cr = await amoCreds();
+  if (!cr) return 'amoCRM не подключена — данных о продажах нет.';
+  crmDomain = cr.domain;
+  const now = nowSec(); const p = localParts(now); const m0 = dayStart(p.y, p.m, 1);
+  const leads = await all(`/leads?filter[updated_at][from]=${now - 75 * DAY}`, 'leads', 24);
+  const users = await amoUsers(); const st = await allStatuses();
+  const who = (id) => users.get(id) || `#${id}`;
+  const won = leads.filter((l) => l.status_id === 142 && (l.closed_at || 0) >= m0);
+  const lost = leads.filter((l) => l.status_id === 143 && (l.closed_at || 0) >= m0);
+  const open = leads.filter((l) => l.status_id !== 142 && l.status_id !== 143);
+  const sum = (a) => a.reduce((s, l) => s + (Number(l.price) || 0), 0);
+  const by = (arr, key) => { const g = new Map(); for (const l of arr) { const k = key(l); const c = g.get(k) || { n: 0, s: 0 }; c.n += 1; c.s += Number(l.price) || 0; g.set(k, c); } return [...g].sort((a, b) => b[1].s - a[1].s || b[1].n - a[1].n); };
+  const reason = (l) => { const f = (l.custom_fields_values || []).find((x) => x.field_id === F_LOSS); return f?.values?.[0]?.value || 'без причины'; };
+  const busy = await openTaskLeads().catch(() => new Set());
+  const L = [];
+  L.push(`Месяц с ${fmtDate(m0)}, сейчас ${fmtDate(now)} (amoCRM, сделки, изменённые за 75 дней).`);
+  L.push(`Успешно закрыто в этом месяце: ${won.length} сделок на ${lei(sum(won))}.`);
+  for (const [k, v] of by(won, (l) => who(l.responsible_user_id))) L.push(`  • ${k}: ${v.n} на ${lei(v.s)}`);
+  L.push(`Отказы в этом месяце: ${lost.length} на ${lei(sum(lost))}.`);
+  for (const [k, v] of by(lost, reason).slice(0, 8)) L.push(`  • ${k}: ${v.n} (${lei(v.s)})`);
+  L.push(`Открытые сделки: ${open.length} на ${lei(sum(open))}. По этапам:`);
+  for (const [k, v] of by(open, (l) => st.get(`${l.pipeline_id}:${l.status_id}`) || `этап ${l.status_id}`).slice(0, 14)) L.push(`  • ${k}: ${v.n} (${lei(v.s)})`);
+  const line = (l, extra) => `  • ${cleanName(l.name)} — ${lei(Number(l.price) || 0)} — ${st.get(`${l.pipeline_id}:${l.status_id}`) || ''} — отв. ${who(l.responsible_user_id)} — ${extra} — lead_id ${l.id} ${leadLink(l.id)}`;
+  const forgot = open.filter((l) => !busy.has(l.id)).sort((a, b) => (Number(b.price) || 0) - (Number(a.price) || 0));
+  L.push(`Открытые сделки БЕЗ открытой задачи: ${forgot.length}. Самые дорогие:`);
+  for (const l of forgot.slice(0, 10)) L.push(line(l, `без движения ${Math.floor((now - (l.updated_at || now)) / DAY)} дн.`));
+  const stale = open.filter((l) => (l.updated_at || 0) < now - 7 * DAY).sort((a, b) => (Number(b.price) || 0) - (Number(a.price) || 0));
+  L.push(`Зависли (не менялись 7+ дней): ${stale.length}. Самые дорогие:`);
+  for (const l of stale.slice(0, 8)) L.push(line(l, `не менялась ${Math.floor((now - (l.updated_at || now)) / DAY)} дн.`));
+  const fresh = open.filter((l) => (l.created_at || 0) >= now - 2 * DAY);
+  L.push(`Новые сделки за 2 дня: ${fresh.length}; из них без задачи: ${fresh.filter((l) => !busy.has(l.id)).length}.`);
+  return L.join('\n');
+}
+/** Одна задача «Связаться» по сделке (после кнопки владельца). Срок — сегодня 17:00, после 15:00 — завтра 12:00. */
+export async function createLeadTask(leadId, text, responsible = null) {
+  const [l] = [...(await leadsByIds([Number(leadId)])).values()];
+  if (!l) throw new Error(`Сделка ${leadId} не найдена в amoCRM`);
+  const p = localParts(nowSec()); const t0 = dayStart(p.y, p.m, p.d);
+  const t1 = localParts(t0 + DAY + 3600);
+  const due = p.hh < 15 ? t0 + 17 * 3600 : dayStart(t1.y, t1.m, t1.d) + 12 * 3600;
+  const r = await amoPost('/tasks', [{ entity_id: l.id, entity_type: 'leads', task_type_id: 1, complete_till: due,
+    responsible_user_id: Number(responsible) || l.responsible_user_id, text: `🧭 Директор: ${String(text).slice(0, 900)} ${CLOSE_RULE}` }]);
+  return { id: r?._embedded?.tasks?.[0]?.id || null, lead: cleanName(l.name), due };
+}

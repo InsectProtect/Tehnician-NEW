@@ -543,6 +543,11 @@ const MIGRATIONS = [
   "ALTER TABLE amo_queue ADD COLUMN grp TEXT NOT NULL DEFAULT ''",
   "ALTER TABLE amo_queue ADD COLUMN pre TEXT NOT NULL DEFAULT ''",
   "CREATE TABLE IF NOT EXISTS asst_pending (id TEXT PRIMARY KEY, tg_id TEXT NOT NULL, chat_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'new', created_at TEXT NOT NULL)",
+  // v154: ИИ-директор (director.js)
+  "CREATE TABLE IF NOT EXISTS dir_memory (id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'rule', text TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT '')",
+  "CREATE TABLE IF NOT EXISTS dir_runs (id TEXT PRIMARY KEY, slot TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS dir_actions (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, type TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}', text TEXT NOT NULL, why TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'new', msg_id TEXT NOT NULL DEFAULT '', ask_msg_id TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, decided_at TEXT)",
+  "CREATE TABLE IF NOT EXISTS dir_feed (id TEXT PRIMARY KEY, kind TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL)",
   "CREATE TABLE IF NOT EXISTS dispatch_plans (id TEXT PRIMARY KEY, day TEXT NOT NULL, by_tg TEXT NOT NULL, plan TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new', created_at TEXT NOT NULL, decided_by TEXT, decided_at TEXT)",
 ];
 

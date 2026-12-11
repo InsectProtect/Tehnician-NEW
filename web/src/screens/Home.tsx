@@ -24,7 +24,7 @@ import {
 import { LOC } from '../locale';
 
 /** Меняется с каждым архивом — по ней видно, какая версия реально открыта на телефоне. */
-export const APP_VERSION = '2026.12.10-v153';
+export const APP_VERSION = '2026.12.11-v154';
 
 const isToday = (iso: string | null) => !!iso && new Date(iso).toDateString() === new Date().toDateString();
 

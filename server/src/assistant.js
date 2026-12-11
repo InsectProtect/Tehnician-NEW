@@ -38,6 +38,10 @@ const TOOLS = [
   { name: 'crm_assign', description: `Передать задачи второму менеджеру (${Object.values(ASSIGNEES).map((a) => a.name).join(', ')}) в amoCRM со сроком. what: overdue (просроченные задачи — переназначить на него), warm / repeat / contracts / new (клиенты из списка — создать ему задачи «Связаться»). to — имя («Саша»). due — срок «ДД.ММ», "today" или "tomorrow" (по умолчанию завтра 18:00). limit — сколько (по умолчанию все, до 60). Сам отправляет план с кнопкой «✅ Передать»; передаётся только после нажатия, Саше придёт уведомление в бот.`, input_schema: { type: 'object', properties: { to: { type: 'string' }, what: { type: 'string', enum: ['overdue', 'warm', 'repeat', 'contracts', 'new'] }, due: { type: 'string' }, limit: { type: 'number' } }, required: ['to', 'what'] } },
   { name: 'day_overview', description: 'ГЛАВНЫЙ инструмент для любых вопросов «что на завтра / на дату / есть ли задачи, выезды, заявки на день»: сверяет ВСЕ источники — таблицу выездов «Ip 2026», заявки техникам в приложении и задачи в amoCRM — и показывает расхождения. date: "today", "tomorrow" или "ДД.ММ".', input_schema: { type: 'object', properties: { date: { type: 'string' } } } },
   { name: 'staff_job', description: 'Дать поручение сотруднику (Раду, Артём, Саша и др.): «привези воды», «забери препараты со склада», «заедь к клиенту за договором». Бот сам отправляет черновик поручения с кнопками «✅ Поставить» / «✖️ Отмена»; поручение уходит сотруднику (в бот и в приложение) только после нажатия. to — имена сотрудников (1–3). title — коротко что сделать (до 200 символов), descr — подробности, если есть. due — срок: "today", "tomorrow" или "ДД.ММ" (по умолчанию сегодня), time — "ЧЧ:ММ" если назвали время.', input_schema: { type: 'object', properties: { to: { type: 'array', items: { type: 'string' } }, title: { type: 'string' }, descr: { type: 'string' }, due: { type: 'string' }, time: { type: 'string' } }, required: ['to', 'title'] } },
+  { name: 'director_remember', description: 'ТОЛЬКО ВЛАДЕЛЕЦ. Запомнить правило для ИИ-директора (он дважды в день разбирает продажи и менеджеров и даёт советы). Вызывай, когда владелец пишет «запомни…», «директор, учти…», «впредь…», «никогда не предлагай…». text — правило одной фразой, как сказал владелец.', input_schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] } },
+  { name: 'director_rules', description: 'ТОЛЬКО ВЛАДЕЛЕЦ. Список правил ИИ-директора с номерами.', input_schema: { type: 'object', properties: {} } },
+  { name: 'director_forget', description: 'ТОЛЬКО ВЛАДЕЛЕЦ. Отменить правило ИИ-директора по номеру (#abc123).', input_schema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
+  { name: 'director_report', description: 'ТОЛЬКО ВЛАДЕЛЕЦ. Запустить разбор ИИ-директора прямо сейчас: сводка и советы с кнопками придут отдельными сообщениями.', input_schema: { type: 'object', properties: {} } },
   { name: 'app_tasks', description: 'Заявки (выезды) техникам в приложении на день: время, техник, клиент, адрес, вредители, статус. date: "today", "tomorrow" или "ДД.ММ".', input_schema: { type: 'object', properties: { date: { type: 'string' } } } },
 ];
 
@@ -67,7 +71,7 @@ const fmtLocal = (iso, opts) => new Intl.DateTimeFormat('ru-RU', { timeZone: TZ,
 const hm = (iso) => fmtLocal(iso, { hour: '2-digit', minute: '2-digit' });
 const dmy = (iso) => fmtLocal(iso, { day: '2-digit', month: '2-digit', year: 'numeric' });
 
-export function initAssistant({ db, audit, dispatch, getSetting, setSetting, linkFor, createJob }) {
+export function initAssistant({ db, audit, dispatch, director, getSetting, setSetting, linkFor, createJob }) {
   // v143: сотрудник по имени (Раду, Артём, Саша…) — активные tech/specialist/manager
   const STAFF_ALIASES = { radu: ['раду', 'radu'], artiom: ['артём', 'артем', 'артёму', 'артему', 'artiom', 'artem', 'артёма', 'артема'], alexandr: ['саша', 'саше', 'сашу', 'саши', 'алекс', 'alex', 'sasha', 'александр', 'alexandr'], irina: ['ира', 'ирина', 'ире', 'ирине', 'irina'], olivia: ['оливия', 'olivia'] };
   const norm = (x) => String(x || '').toLowerCase().replace(/ё/g, 'е').replace(/ț/g, 't').replace(/ș/g, 's').trim();
@@ -232,6 +236,13 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
 
   async function runTool(name, input, role, ctx = {}) {
     try {
+      if (name.startsWith('director_')) {
+        if (!director || !director.isOwner(ctx.tg)) return 'Это может только владелец (АД).';
+        if (name === 'director_remember') return await director.remember(input?.text, ctx.tg);
+        if (name === 'director_rules') return await director.rulesText();
+        if (name === 'director_forget') return await director.forget(input?.id);
+        if (name === 'director_report') { director.run({ slot: 'manual' }).catch((e) => console.error('director', e)); return 'Разбор запущен — сводка и советы придут отдельными сообщениями через 1–2 минуты. Ответь владельцу одной короткой фразой.'; }
+      }
       if (name === 'app_tasks') return await appTasks(input?.date);
       if (name === 'staff_job') return await staffJob(input, ctx);
       if (name === 'day_overview') {
@@ -538,6 +549,7 @@ export function initAssistant({ db, audit, dispatch, getSetting, setSetting, lin
         ? '11. Массовые действия (сразу по многим клиентам/сделкам/задачам) решает только администратор — ты сейчас говоришь с ним; но и ему ты их не выполняешь, а описываешь, что получится, и советуешь сделать через Claude в приложении Claude или в amoCRM.'
         : '11. МАССОВЫЕ ДЕЙСТВИЯ — ТОЛЬКО АДМИНИСТРАТОР (исключения: 1) распределение выездов дня по Раду и Артёму — инструмент dispatch_plan, он только предлагает план с кнопкой «Применить»; 2) рабочие списки для звонков — тёплые клиенты, повторная обработка, истекающие/просроченные договоры, просроченные задачи, задачи на день — Ирине можно выдавать ЦЕЛИКОМ, это её работа; 3) задачи «Связаться» по этим спискам — только через crm_make_tasks с кнопкой подтверждения; 4) передача задач второму менеджеру — только через crm_assign с кнопкой «Передать»). Если просят что-то сразу по многим клиентам, сделкам или задачам (больше 5): закрыть/перенести/удалить сделки или задачи, сменить ответственного, перевести этап, массово «отказ», рассылка клиентам, выгрузка всей клиентской базы «для отправки кому-то» — не помогай это сделать и не давай инструкций, как сделать это массово. Ответь: «Массовые действия делает только администратор — напиши АД», и предложи разобрать клиентов по одному.',
       '',
+      director && director.isOwner(user.tg_id) ? 'ИИ-ДИРЕКТОР: ты говоришь с владельцем. Если он учит директора («запомни…», «впредь…», «директор, учти…») — вызови director_remember; «какие правила у директора» — director_rules; «отмени правило #…» — director_forget; «разбор сейчас / что по продажам у директора» — director_report.' : '',
       'ПОРЯДОК ОТВЕТА: сначала вызови ВСЕ нужные инструменты (можно несколько сразу), потом дай ОДИН итоговый ответ. Никогда не пиши «нет доступа», «не могу проверить», «не вижу», пока не вызвал инструменты. Не дроби ответ и не пиши промежуточных «сейчас посмотрю».',
       'Поручения сотрудникам: «дай задачу Раду / Артёму / Саше — привези воды» (или любое другое задание) — вызови staff_job (to — имена, title — что сделать, due — срок, по умолчанию сегодня). Это одиночное поручение, а не массовое действие: Ирине разрешено. staff_job присылает черновик с кнопкой «✅ Поставить» — поручение уходит только после нажатия; не пиши, что поручение поставлено. Не путать с задачами amoCRM по клиентам (crm_assign/crm_make_tasks).',
       'Вопросы «есть ли задачи / выезды / заявки на завтра (на дату, на сегодня)» — ВСЕГДА вызывай day_overview: он сверяет таблицу «Ip 2026», приложение и amoCRM. Не отвечай по одному источнику. Отвечай только после сверки: сколько и что запланировано, кто едет, и отдельно — расхождения между источниками.',

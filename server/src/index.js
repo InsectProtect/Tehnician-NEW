@@ -41,6 +41,7 @@ import { buildRecommendations, PESTS_BY_PROCEDURE } from './recs.js';
 import { handleMgrCommand, initMgrWatch, watchTest, watchTestCleanup, amoPing } from './mgrbot.js';
 import { initAssistant, assistantAllowed } from './assistant.js';
 import { initDispatch } from './dispatch.js';
+import { initDirector } from './director.js';
 import { botEnabled, sendMessage, sendPhotos, discoverChats, escHtml, setWebhook, webhookSecret, chatTitle } from './tgbot.js';
 import { visitReportHtml } from './pages.js';
 import { importClients, searchLocalClients, getLocalClient, createClient } from './clients.js';
@@ -5054,7 +5055,15 @@ const sales = initSales({ db, route, must, str, uid, now, getSetting, setSetting
 // ежедневный обход amoCRM: задачи «Связаться» + сообщение менеджеру от бота (mgrbot.js, v123)
 const mgrWatch = initMgrWatch({ db, getSetting, setSetting });
 const dispatch = initDispatch({ db, getSetting, audit, isAllowed: assistantAllowed, makeTasks: (plan, who, techs) => tasksFromPlan(plan, who, techs) });
-const assistant = initAssistant({ db, audit, dispatch, getSetting, setSetting,
+// v154: ИИ-директор — сводки владельцу утром/вечером, советы с кнопкой, обучение на правилах и решениях
+const director = initDirector({ db, route, must, getSetting, setSetting, audit, sales,
+  zonedIso: (y, m, d, h, mi) => zonedIso(y, m, d, h, mi, TZN),
+  createJob: async (author, tg, f) => {
+    const [u] = await db.query("SELECT tg_id, name, role FROM users WHERE tg_id = $1 AND status = 'active'", [String(tg)]);
+    must(u && u.role !== 'admin', 400, 'Поручения ставятся сотрудникам');
+    return createJobFor(author, u, jobFields({ title: f.title, descr: f.descr || '', due_at: f.due_at || null, due_time: f.due_time || '', points: 0, penalty: 0 }));
+  } });
+const assistant = initAssistant({ db, audit, dispatch, director, getSetting, setSetting,
   linkFor: (ym) => (publicBase() ? `${publicBase()}/r/asst/${ym}.md?${signLink(`asst:${ym}`, 3600 * 24 * 60)}` : null),
   // v143: поручение сотруднику от помощника (Ирина: «дай задачу Раду — привези воды»)
   createJob: async (author, tg, { title, descr, due_at, due_time }) => {
@@ -5912,6 +5921,8 @@ async function handleUpdate(u) {
     }
   }
 
+  // v154: ответ владельца «почему не надо» на совет директора
+  if (c.type === 'private' && m.reply_to_message && m.text && await director.onReply(m)) return;
   // v146: голосовое офиса в личке бота → распознавание → помощник
   if (c.type === 'private' && (m.voice || m.audio) && !m.from?.is_bot && m.from?.id) {
     const [me] = await db.query("SELECT tg_id, name, role FROM users WHERE tg_id = $1 AND role IN ('admin', 'manager') AND status = 'active'", [String(m.from.id)]);
@@ -7260,6 +7271,7 @@ async function handleCallback(q) {
   }
   if (await car.handleCallback(q)) return;
   if (await dispatch.onCallback(q)) return;
+  if (await director.onCallback(q)) return;
   if (await assistant.onCallback(q)) return;
   if (data.startsWith('anok:') || data.startsWith('anno:')) {
     if (!(await isAdminTg(q.from?.id))) return answerCallback(q.id, 'Только администратор');
