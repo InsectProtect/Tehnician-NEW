@@ -5066,7 +5066,7 @@ const director = initDirector({ db, route, must, getSetting, setSetting, audit, 
     must(u && u.role !== 'admin', 400, 'Поручения ставятся сотрудникам');
     return createJobFor(author, u, jobFields({ title: f.title, descr: f.descr || '', due_at: f.due_at || null, due_time: f.due_time || '', points: 0, penalty: 0 }));
   } });
-const assistant = initAssistant({ db, audit, dispatch, director, getSetting, setSetting,
+const assistant = initAssistant({ db, audit, dispatch, director, getSetting, setSetting, visit: { preview: visitPreview },
   linkFor: (ym) => (publicBase() ? `${publicBase()}/r/asst/${ym}.md?${signLink(`asst:${ym}`, 3600 * 24 * 60)}` : null),
   // v143: поручение сотруднику от помощника (Ирина: «дай задачу Раду — привези воды»)
   createJob: async (author, tg, { title, descr, due_at, due_time }) => {
@@ -6776,6 +6776,13 @@ async function tasksFromPlan(plan, who, techs) {
     } catch (e) { out.failed.push(`${x.address || x.text}: ${e.message}`); }
   }
   return out;
+}
+
+/** v158: выезд (обработка) словами через помощника: разбор текста → строка для таблицы «Ip 2026» (заявки техникам идут из таблицы). */
+async function visitPreview(text) {
+  const parsed = parseTask(String(text || ''), new Date(), await parseOpts()) || {};
+  const dup = parsed.address || parsed.phone ? await findDupTask({ ...parsed, company: parsed.company || '' }).catch(() => null) : null;
+  return { parsed, dup: dup ? `№ ${dup.task.task_no} (${dup.why})` : '' };
 }
 
 async function findDupTask(p, { excludeId = null } = {}) {

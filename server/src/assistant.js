@@ -6,7 +6,7 @@
 import crypto from 'node:crypto';
 import { sendMessage, editMessage, escHtml, tgCall, answerCallback, fileUrl } from './tgbot.js';
 import { sheetDayRows } from './dispatch.js';
-import { amoToolText, listCandidates, createListTasks, amoReady, overdueTaskItems, dueAt, fmtDue, assignTasks } from './mgrbot.js';
+import { amoToolText, listCandidates, createListTasks, amoReady, overdueTaskItems, dueAt, fmtDue, assignTasks, amoFindUser, amoUserNames, amoFindLeads, createTasksFor } from './mgrbot.js';
 
 const KEY = () => process.env.ANTHROPIC_API_KEY || '';
 const MODEL = () => process.env.ASSISTANT_MODEL || 'claude-sonnet-5-5';
@@ -42,6 +42,8 @@ const TOOLS = [
   { name: 'director_rules', description: 'ТОЛЬКО ВЛАДЕЛЕЦ. Список правил ИИ-директора с номерами.', input_schema: { type: 'object', properties: {} } },
   { name: 'director_forget', description: 'ТОЛЬКО ВЛАДЕЛЕЦ. Отменить правило ИИ-директора по номеру (#abc123).', input_schema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
   { name: 'director_report', description: 'ТОЛЬКО ВЛАДЕЛЕЦ. Запустить разбор ИИ-директора прямо сейчас: сводка и советы с кнопками придут отдельными сообщениями.', input_schema: { type: 'object', properties: {} } },
+  { name: 'task_for', description: 'ГЛАВНЫЙ инструмент, когда просят «поставь/дай задачу <кому-то> в amoCRM» по конкретным сделкам или клиентам — любому сотруднику amoCRM (Раду, Саша, Ирина и др.), в т.ч. по закрытым/отказным сделкам. to — имя сотрудника как сказали. leads — список сделок: названия фирм/клиентов, телефоны или номера сделок (из сообщения или из прошлых ответов в разговоре); пустой — одна задача без сделки. text — что сделать (например «повторно обработать отказ: позвонить, узнать причину, предложить обработку»). due — "today", "tomorrow" или "ДД.ММ" (по умолчанию завтра 18:00). reassign — true, только если прямо просят СМЕНИТЬ ответственного сделки (только администратор). Сам ищет сделки и сотрудника в amoCRM и присылает план с кнопкой «✅ Поставить»; задачи появятся только после нажатия.', input_schema: { type: 'object', properties: { to: { type: 'string' }, leads: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, due: { type: 'string' }, reassign: { type: 'boolean' } }, required: ['to', 'text'] } },
+  { name: 'visit_for', description: 'ОБРАБОТКА (выезд к клиенту). Выезды сначала вписываются в таблицу «Ip 2026», оттуда распределением уходят техникам — поэтому этот инструмент НЕ создаёт заявку, а готовит СТРОКУ ДЛЯ ТАБЛИЦЫ (дата, время, адрес/клиент и техник, телефон, вредитель) и проверяет, нет ли уже такой заявки. to — техник, если назвали (Раду, Артём), иначе пусто. text — всё о выезде одним текстом: клиент/фирма, адрес, телефон, дата и время, вредители, цена, комментарий (из сообщения и прошлых ответов). Строка приходит отдельным сообщением, её копируют в таблицу.', input_schema: { type: 'object', properties: { to: { type: 'string' }, text: { type: 'string' } }, required: ['text'] } },
   { name: 'app_tasks', description: 'Заявки (выезды) техникам в приложении на день: время, техник, клиент, адрес, вредители, статус. date: "today", "tomorrow" или "ДД.ММ".', input_schema: { type: 'object', properties: { date: { type: 'string' } } } },
 ];
 
@@ -71,7 +73,7 @@ const fmtLocal = (iso, opts) => new Intl.DateTimeFormat('ru-RU', { timeZone: TZ,
 const hm = (iso) => fmtLocal(iso, { hour: '2-digit', minute: '2-digit' });
 const dmy = (iso) => fmtLocal(iso, { day: '2-digit', month: '2-digit', year: 'numeric' });
 
-export function initAssistant({ db, audit, dispatch, director, getSetting, setSetting, linkFor, createJob }) {
+export function initAssistant({ db, audit, dispatch, director, visit, getSetting, setSetting, linkFor, createJob }) {
   // v143: сотрудник по имени (Раду, Артём, Саша…) — активные tech/specialist/manager
   const STAFF_ALIASES = { radu: ['раду', 'radu'], artiom: ['артём', 'артем', 'артёму', 'артему', 'artiom', 'artem', 'артёма', 'артема'], alexandr: ['саша', 'саше', 'сашу', 'саши', 'алекс', 'alex', 'sasha', 'александр', 'alexandr'], irina: ['ира', 'ирина', 'ире', 'ирине', 'irina'], olivia: ['оливия', 'olivia'] };
   const norm = (x) => String(x || '').toLowerCase().replace(/ё/g, 'е').replace(/ț/g, 't').replace(/ș/g, 's').trim();
@@ -120,6 +122,35 @@ export function initAssistant({ db, audit, dispatch, director, getSetting, setSe
     await sendMessage(ctx.chatId, escHtml(text), { replyMarkup: { inline_keyboard: [[{ text: '✅ Поставить', callback_data: `sjk:${id}` }, { text: '✖️ Отмена', callback_data: `sjn:${id}` }]] } });
     ctx.planSent = true;
     return 'Черновик поручения уже отправлен отдельным сообщением с кнопками «✅ Поставить» / «✖️ Отмена». Поручение ещё НЕ поставлено. Если больше нечего сказать — ответь одним символом «-».';
+  }
+  /** v158: выезд → строка для таблицы «Ip 2026» (дата | время | адрес/клиент + техник | телефон | вредитель). */
+  async function visitFor(input, ctx) {
+    if (!visit || !ctx.chatId) return 'Сейчас недоступно.';
+    let tech = '';
+    if (input.to) {
+      const u = await findStaff(input.to);
+      if (!u) return `Не нашёл техника «${input.to}». Спроси, кому именно (или без техника — распределение назначит само).`;
+      if (u.many) return `Несколько совпадений: ${u.many.map((x) => x.name).join(', ')} — уточни.`;
+      if (!['tech', 'specialist'].includes(u.role)) return `${u.name} — не техник. Выезды — техникам; менеджеру — task_for или staff_job.`;
+      tech = String(u.name).split(/\s+/)[0];
+    }
+    const text = String(input.text || '').trim().slice(0, 3000);
+    const { parsed: p, dup } = await visit.preview(text);
+    if (!p.address && !p.phone) return 'В тексте нет ни адреса, ни телефона — спроси их.';
+    const f = (o) => p.planned_at ? new Intl.DateTimeFormat('ru-RU', { timeZone: TZ, ...o }).format(new Date(p.planned_at)) : '';
+    const date = f({ day: '2-digit', month: '2-digit', year: 'numeric' });
+    const time = p.has_time ? f({ hour: '2-digit', minute: '2-digit' }) : '';
+    const place = [p.company, p.address, p.comment].filter(Boolean).join(', ').replace(/\s+/g, ' ') + (tech ? ` ${tech}` : '');
+    const pests = (p.pests || []).join(', ') + (p.price != null ? `${p.pests?.length ? ', ' : ''}${p.price ? `${p.price} лей` : 'по договору'}` : '');
+    const row = [date, time, place, p.phone || '', pests].join('\t');
+    const L = [`📋 Выезд — строка для таблицы «Ip 2026»${tech ? ` (техник: ${tech})` : ''}:`, '',
+      `Дата: ${date || '— не распознана'} · Время: ${time || '—'}`, `Адрес/клиент: ${place || '—'}`, `Телефон: ${p.phone || '—'}`, `Вредитель/цена: ${pests || '—'}`,
+      ...(dup ? ['', `⚠️ Похожая заявка уже есть в приложении: ${dup}`] : []),
+      '', 'Нажми на строку ниже — она скопируется; вставь в таблицу в первую колонку нужного дня, ячейки разложатся сами. Дальше — «распредели выезды», и заявка уйдёт технику.'];
+    await sendMessage(ctx.chatId, escHtml(L.join('\n')));
+    await sendMessage(ctx.chatId, `<code>${escHtml(row)}</code>`);
+    ctx.planSent = true;
+    return 'Строка для таблицы уже отправлена отдельными сообщениями. Заявка технику ещё НЕ создана — она появится после записи в таблицу и распределения. Если больше нечего сказать — ответь «-».';
   }
   async function names() { return new Map((await db.query('SELECT tg_id, name FROM users')).map((u) => [String(u.tg_id), u.name])); }
   async function periodData(from, to) {
@@ -253,6 +284,12 @@ export function initAssistant({ db, audit, dispatch, director, getSetting, setSe
         if (name === 'director_forget') return await director.forget(input?.id);
         if (name === 'director_report') { director.run({ slot: 'manual' }).catch((e) => console.error('director', e)); return 'Разбор запущен — сводка и советы придут отдельными сообщениями через 1–2 минуты. Ответь владельцу одной короткой фразой.'; }
       }
+      if (name === 'task_for') {
+        if (!ctx.chatId) return 'Недоступно.';
+        if (!(await amoReady())) return 'amoCRM сейчас не подключена к серверу — поставить задачу нельзя. Скажи об этом.';
+        return await planTaskFor(ctx.chatId, ctx.tg, input || {}, role, ctx);
+      }
+      if (name === 'visit_for') return await visitFor(input || {}, ctx);
       if (name === 'app_tasks') return await appTasks(input?.date);
       if (name === 'staff_job') return await staffJob(input, ctx);
       if (name === 'day_overview') {
@@ -328,6 +365,37 @@ export function initAssistant({ db, audit, dispatch, director, getSetting, setSe
     const kb = { inline_keyboard: [[{ text: `✅ Передать ${a.name} (${items.length})`, callback_data: `ctk:${id}` }, { text: '✖️ Отмена', callback_data: `ctn:${id}` }]] };
     for (let i = 0; i < text.length; i += 3800) await sendMessage(chatId, escHtml(text.slice(i, i + 3800)), i + 3800 >= text.length ? { replyMarkup: kb } : {});
     return `План передачи (${items.length}) уже отправлен сообщением с кнопкой «✅ Передать». Не повторяй список — одной строкой попроси проверить и нажать кнопку. Ещё ничего не передано.`;
+  }
+  /** v158: задача любому сотруднику amoCRM по названным сделкам — план с кнопкой «✅ Поставить». */
+  const AMO_TG = (() => { try { if (process.env.AMO_TG) return JSON.parse(process.env.AMO_TG); } catch { /* */ } return { 14169510: '8268252360', 12428850: '8253918452' }; })();
+  async function planTaskFor(chatId, tg, { to, leads = [], text, due, reassign }, role, ctx) {
+    const u = await amoFindUser(to);
+    if (!u) return `В amoCRM нет сотрудника «${to}». Есть: ${(await amoUserNames()).join(', ')}. Спроси, кому именно.`;
+    if (u.many) return `Под «${to}» подходят несколько сотрудников amoCRM: ${u.many.map((x) => x.name).join(', ')}. Спроси, кому именно.`;
+    const found = await amoFindLeads(Array.isArray(leads) ? leads : [leads]);
+    const items = []; const miss = []; const many = [];
+    for (const f of found) {
+      if (!f.found.length) miss.push(f.q);
+      else if (f.found.length > 1 && !/^\d+$/.test(f.q) && new Set(f.found.map((x) => x.name)).size > 1) many.push(f);
+      else for (const x of f.found) if (!items.some((i) => i.lead_id === x.lead_id)) items.push(x);
+    }
+    if (leads.length && !items.length) return `Ни одну сделку не нашёл в amoCRM.${miss.length ? ` Не найдено: ${miss.join(', ')}.` : ''}${many.length ? ` Неоднозначно: ${many.map((f) => `«${f.q}» → ${f.found.map((x) => `${x.name} (№${x.lead_id})`).join(' / ')}`).join('; ')}.` : ''} Попроси уточнить название или номер сделки.`;
+    const re = Boolean(reassign) && role === 'admin';
+    const dueTs = dueAt(due);
+    const id = crypto.randomUUID().slice(0, 12);
+    await db.query('INSERT INTO crm_task_plans (id, by_tg, kind, items, per_day, status, created_at, opts) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
+      [id, String(tg), 'taskfor', JSON.stringify(items), 0, 'new', new Date().toISOString(), JSON.stringify({ user: u, text: String(text || '').slice(0, 800), due: dueTs, reassign: re })]);
+    const L = [`📝 Задача в amoCRM → ${u.name}, срок до ${fmtDue(dueTs)} 18:00${re ? ', ответственный сделок сменится на него' : ''}.`, `Что сделать: ${text}`, '',
+      ...(items.length ? items.map((c, i) => `${i + 1}. ${c.name}${c.price ? ` — ${c.price} лей` : ''} — ${c.status} (№${c.lead_id})`) : ['(одна задача без привязки к сделке)']),
+      ...(miss.length ? ['', `Не нашёл в amoCRM: ${miss.join(', ')}`] : []),
+      ...(many.length ? ['', 'Несколько похожих — не включил, уточни номер:', ...many.map((f) => `«${f.q}»: ${f.found.map((x) => `${x.name} №${x.lead_id}`).join('; ')}`)] : []),
+      ...(reassign && !re ? ['', 'Сменить ответственного может только администратор — ставлю только задачи.'] : []),
+      '', '«✅ Поставить» — задачи появятся в amoCRM.'];
+    const msg = L.join('\n');
+    const kb = { inline_keyboard: [[{ text: `✅ Поставить ${u.name} (${Math.max(1, items.length)})`, callback_data: `ctk:${id}` }, { text: '✖️ Отмена', callback_data: `ctn:${id}` }]] };
+    for (let i = 0; i < msg.length; i += 3800) await sendMessage(chatId, escHtml(msg.slice(i, i + 3800)), i + 3800 >= msg.length ? { replyMarkup: kb } : {});
+    ctx.planSent = true;
+    return `План (${items.length} сделок → ${u.name}) уже отправлен с кнопкой «✅ Поставить». Не повторяй список. Задачи ещё НЕ созданы. Ответь одной строкой или «-».`;
   }
   /** Итог передачи: сообщение Саше и офису. */
   async function finishAssign(row, r, chatId) {
@@ -481,6 +549,23 @@ export function initAssistant({ db, audit, dispatch, director, getSetting, setSe
       return true;
     }
     await answerCallback(q.id, 'Выполняю…');
+    if (row.kind === 'taskfor') {
+      try {
+        const o = JSON.parse(row.opts || '{}'); const items = JSON.parse(row.items || '[]');
+        const r = await createTasksFor(o.user.id, items, o.text, o.due, o.reassign);
+        const msg = `✅ ${o.user.name}: создано задач ${r.created}${o.reassign ? `, сделок переназначено ${r.moved}` : ''}. Срок до ${fmtDue(o.due)} 18:00.`;
+        await db.query("UPDATE crm_task_plans SET status = 'done', result = $1 WHERE id = $2", [msg, id]);
+        await editMessage(chatId, q.message.message_id, `${escHtml(q.message.text || '')}\n\n${escHtml(msg)}`).catch(() => {});
+        const [me] = await db.query('SELECT name FROM users WHERE tg_id = $1', [tg]);
+        const toTg = AMO_TG[o.user.id];
+        if (toTg && r.created) await sendMessage(toTg, escHtml(`📋 ${me?.name || 'Офис'} поставил(а) тебе задачи в amoCRM (${r.created}), срок до ${fmtDue(o.due)} 18:00.\nЧто сделать: ${o.text}\n\n${items.slice(0, 30).map((c, i) => `${i + 1}. ${c.name}${c.price ? ` — ${c.price} лей` : ''}`).join('\n')}\n\nЗакрывай каждую с результатом в amoCRM.`)).catch(() => {});
+        await Promise.resolve(audit?.({ id: tg, name: me?.name || tg }, 'Задачи amoCRM сотруднику', o.user.name, msg)).catch(() => {});
+      } catch (e) {
+        await db.query("UPDATE crm_task_plans SET status = 'new' WHERE id = $1", [id]);
+        await sendMessage(chatId, `⚠️ Не получилось поставить задачи: ${escHtml(e.message)}`);
+      }
+      return true;
+    }
     if (String(row.kind).startsWith('assign:')) {
       try {
         const o = JSON.parse(row.opts || '{}');
@@ -560,6 +645,9 @@ export function initAssistant({ db, audit, dispatch, director, getSetting, setSe
         : '11. МАССОВЫЕ ДЕЙСТВИЯ — ТОЛЬКО АДМИНИСТРАТОР (исключения: 1) распределение выездов дня по Раду и Артёму — инструмент dispatch_plan, он только предлагает план с кнопкой «Применить»; 2) рабочие списки для звонков — тёплые клиенты, повторная обработка, истекающие/просроченные договоры, просроченные задачи, задачи на день — Ирине можно выдавать ЦЕЛИКОМ, это её работа; 3) задачи «Связаться» по этим спискам — только через crm_make_tasks с кнопкой подтверждения; 4) передача задач второму менеджеру — только через crm_assign с кнопкой «Передать»). Если просят что-то сразу по многим клиентам, сделкам или задачам (больше 5): закрыть/перенести/удалить сделки или задачи, сменить ответственного, перевести этап, массово «отказ», рассылка клиентам, выгрузка всей клиентской базы «для отправки кому-то» — не помогай это сделать и не давай инструкций, как сделать это массово. Ответь: «Массовые действия делает только администратор — напиши АД», и предложи разобрать клиентов по одному.',
       '',
       director && director.isOwner(user.tg_id) ? 'ИИ-ДИРЕКТОР: ты говоришь с владельцем. Если он учит директора («запомни…», «впредь…», «директор, учти…») — вызови director_remember; «какие правила у директора» — director_rules; «отмени правило #…» — director_forget; «разбор сейчас / что по продажам у директора» — director_report.' : '',
+      'ТРИ ВИДА РАБОТЫ — различай: 1) ОБРАБОТКА/ВЫЕЗД к клиенту (дезинсекция, дератизация, повторная обработка у клиента, «отправь Раду к …») — visit_for: выезды идут через таблицу «Ip 2026», бот даёт строку для таблицы, а заявки техникам создаёт распределение («распредели выезды»); 2) ЗАДАЧА В amoCRM менеджеру или сотруднику («позвонить, обработать сделку, связаться с клиентом» по сделкам) — task_for; 3) ПОРУЧЕНИЕ — разовое дело не по клиенту («привези воды», «забери препараты») — staff_job. Если по словам неясно, что из трёх, — задай ОДИН короткий вопрос: «Это выезд к клиенту, задача в amoCRM или поручение?».',
+      'ЗАДАЧИ СОТРУДНИКАМ В amoCRM: любые просьбы «поставь/дай/передай задачу <имя> по <сделкам/клиентам>» (Раду, Саша, Ирина, кто угодно из amoCRM, в т.ч. по отказным/закрытым сделкам) — вызывай task_for с названиями сделок из сообщения или из прошлых ответов. Не отвечай «не могу» и не советуй делать вручную, пока не вызвал task_for. Разовое поручение без amoCRM («привези воды») — staff_job.',
+      'ЧЕСТНОСТЬ: никогда не пиши, что ты «открывал», «смотрел», «проверял» карточки или видел данные, если в ЭТОМ ответе не вызывал инструмент, который их вернул.',
       'ПОРЯДОК ОТВЕТА: сначала вызови ВСЕ нужные инструменты (можно несколько сразу), потом дай ОДИН итоговый ответ. Никогда не пиши «нет доступа», «не могу проверить», «не вижу», пока не вызвал инструменты. Не дроби ответ и не пиши промежуточных «сейчас посмотрю».',
       'Поручения сотрудникам: «дай задачу Раду / Артёму / Саше — привези воды» (или любое другое задание) — вызови staff_job (to — имена, title — что сделать, due — срок, по умолчанию сегодня). Это одиночное поручение, а не массовое действие: Ирине разрешено. staff_job присылает черновик с кнопкой «✅ Поставить» — поручение уходит только после нажатия; не пиши, что поручение поставлено. Не путать с задачами amoCRM по клиентам (crm_assign/crm_make_tasks).',
       'Вопросы «есть ли задачи / выезды / заявки на завтра (на дату, на сегодня)» — ВСЕГДА вызывай day_overview: он сверяет таблицу «Ip 2026», приложение и amoCRM. Не отвечай по одному источнику. Отвечай только после сверки: сколько и что запланировано, кто едет, и отдельно — расхождения между источниками.',

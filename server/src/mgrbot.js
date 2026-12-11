@@ -778,3 +778,52 @@ export async function amoWatchEvents({ newMin = 30, lostMin = 2000, overdueH = 2
   }
   return ev;
 }
+
+// ---------- v158: задача любому сотруднику amoCRM по названным сделкам (помощник, по кнопке) ----------
+const USER_ALIASES = (() => {
+  try { if (process.env.AMO_USER_ALIASES) return JSON.parse(process.env.AMO_USER_ALIASES); } catch { /* по умолчанию */ }
+  return { 'раду': 14169510, 'radu': 14169510, 'раде': 14169510, 'саша': 12428850, 'саше': 12428850, 'сашу': 12428850, 'алекс': 12428850, 'alex': 12428850, 'александр': 12428850 };
+})();
+const norm = (s) => String(s || '').toLowerCase().replace(/ё/g, 'е').replace(/[^a-zа-яăâîșşțţ0-9 ]/gi, ' ').replace(/\s+/g, ' ').trim();
+/** Сотрудник amoCRM по имени («Раду», «Ирина», «ALEX»): псевдонимы → имя пользователя amoCRM. */
+export async function amoFindUser(q) {
+  const k = norm(q);
+  if (!k) return null;
+  const users = await amoUsers();
+  for (const [a, id] of Object.entries(USER_ALIASES)) if (k === a || k.split(' ').includes(a)) return { id: Number(id), name: users.get(Number(id)) || q };
+  const list = [...users].filter(([, n]) => norm(n).includes(k) || k.includes(norm(n)) || norm(n).split(' ').some((w) => w.length > 2 && k.split(' ').includes(w)));
+  return list.length === 1 ? { id: list[0][0], name: list[0][1] } : list.length ? { many: list.map(([id, name]) => ({ id, name })) } : null;
+}
+/** Список пользователей amoCRM (для подсказки «кому можно»). */
+export async function amoUserNames() { return [...(await amoUsers()).values()]; }
+/** Сделки по словам: id, телефон или название (ищет и в закрытых). Каждое слово → лучшая сделка или варианты. */
+export async function amoFindLeads(queries) {
+  const cr = await amoCreds();
+  if (!cr) throw new Error('amoCRM не подключена');
+  crmDomain = cr.domain;
+  const st = await allStatuses();
+  const shape = (l) => ({ lead_id: l.id, name: cleanName(l.name), price: Number(l.price) || 0, status: st.get(`${l.pipeline_id}:${l.status_id}`) || (l.status_id === 143 ? 'Закрыто и не реализовано' : l.status_id === 142 ? 'Успешно' : ''), responsible: l.responsible_user_id, link: leadLink(l.id) });
+  const out = [];
+  for (const q0 of queries.slice(0, 40)) {
+    const q = String(q0 || '').trim(); if (!q) continue;
+    if (/^\d{6,10}$/.test(q)) { const m = await leadsByIds([Number(q)]); const l = m.get(Number(q)); out.push({ q, found: l ? [shape(l)] : [] }); continue; }
+    const r = await amoGet(`/leads?query=${encodeURIComponent(q)}&limit=10`).catch(() => null);
+    const found = (r?._embedded?.leads || []).map(shape);
+    const exact = found.filter((x) => norm(x.name) === norm(q));
+    out.push({ q, found: exact.length ? exact : found.slice(0, 5) });
+  }
+  return out;
+}
+/** Создать задачи пользователю по сделкам (+ по желанию сменить ответственного сделки). Без сделок — одна задача без привязки. */
+export async function createTasksFor(userId, items, text, due, reassign = false) {
+  const t = `${String(text || 'Обработать сделку').slice(0, 800)} ${CLOSE_RULE}`;
+  const tasks = items.length ? items.map((c) => ({ entity_id: c.lead_id, entity_type: 'leads', task_type_id: 1, complete_till: due, responsible_user_id: Number(userId), text: t }))
+    : [{ task_type_id: 1, complete_till: due, responsible_user_id: Number(userId), text: t }];
+  let created = 0; let moved = 0;
+  for (let i = 0; i < tasks.length; i += 50) { const r = await amoPost('/tasks', tasks.slice(i, i + 50)); created += (r?._embedded?.tasks || []).length; }
+  if (reassign && items.length) {
+    const p = items.map((c) => ({ id: c.lead_id, responsible_user_id: Number(userId) }));
+    for (let i = 0; i < p.length; i += 50) { const r = await amoPatch('/leads', p.slice(i, i + 50)); moved += (r?._embedded?.leads || []).length; }
+  }
+  return { created, moved };
+}
