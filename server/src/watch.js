@@ -203,6 +203,7 @@ export function initWatch({ db, route, must, getSetting, setSetting, audit, publ
     const cmd = String(body?.cmd || '').toLowerCase();
     if (cmd && cmd !== 'history') return cmd === 'contact' ? {} : { ok: true };
     const c = parsePbx(body || {});
+    if (!c.phone && !c.call_id) return { ok: true }; // проверка связи из АТС — пустой запрос
     await savePbx(c, body);
     return { ok: true };
   }
