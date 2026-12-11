@@ -147,9 +147,19 @@ export function initAssistant({ db, audit, dispatch, director, getSetting, setSe
     }
     for (const t of D.tasks) push(t.created_at, `📝 ${hm(t.created_at)} · ${D.nm.get(String(t.by_tg)) || t.by_tg}: задачи amoCRM — ${KIND_RU[t.kind] || t.kind}, ${cnt(t.items)} клиент(ов) — ${STATUS_RU[t.status] || t.status}${t.result ? ` (${t.result})` : ''}`);
     for (const d of D.disp) push(d.created_at, `🚐 ${hm(d.created_at)} · ${D.nm.get(String(d.by_tg)) || d.by_tg}: распределение выездов на ${d.day} — ${STATUS_RU[d.status] || d.status}`);
+    // v155: ИИ-директор — разборы, советы и решения владельца (копия базы директора попадает на компьютер вместе с журналом)
+    const SLOT_RU = { morning: 'утро', evening: 'итог дня', manual: 'по запросу' };
+    const DST = { new: 'ждёт кнопки', working: 'выполняется', ok: '✅ сделано', no: '✖ отклонено', fail: '⚠️ не получилось' };
+    const TY = { nudge: 'сообщение', job: 'поручение', amo_task: 'задача amoCRM' };
+    const runs = await db.query('SELECT slot, summary, created_at FROM dir_runs WHERE created_at >= $1 AND created_at < $2 ORDER BY created_at', [from, to]).catch(() => []);
+    for (const r of runs) push(r.created_at, `🧭 ${hm(r.created_at)} · Директор (${SLOT_RU[r.slot] || r.slot}): ${String(r.summary || '').replace(/\n+/g, ' ')}`);
+    const acts = await db.query('SELECT type, payload, text, why, status, reason, result, created_at FROM dir_actions WHERE created_at >= $1 AND created_at < $2 ORDER BY created_at', [from, to]).catch(() => []);
+    for (const a of acts) push(a.created_at, `💡 ${hm(a.created_at)} · совет директора (${TY[a.type] || a.type}): ${a.text.replace(/\n+/g, ' ')} — **${DST[a.status] || a.status}**${a.result ? ` (${a.result})` : ''}${a.reason ? ` — причина владельца: ${a.reason}` : ''}`);
     const L = [`# Журнал помощника Claude — ${String(m).padStart(2, '0')}.${y}`, '', 'Бот @IPinsect_bot: кто что спрашивал, что ответил бот, задачи и распределения.', ''];
     if (!days.size) L.push('Запросов не было.');
     for (const [d, lines] of days) L.push(`## ${d}`, '', ...lines.map((x) => `${x}\n`), '');
+    const dr = await db.query("SELECT id, text, created_at FROM dir_memory WHERE active = 1 AND kind = 'rule' ORDER BY created_at").catch(() => []);
+    L.push('', '## Правила ИИ-директора (действуют сейчас)', '', ...(dr.length ? dr.map((r) => `- #${r.id} (${dmy(r.created_at)}): ${r.text}`) : ['- пока нет']), '');
     return L.join('\n');
   }
 
