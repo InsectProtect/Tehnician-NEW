@@ -736,3 +736,45 @@ export async function createLeadTask(leadId, text, responsible = null) {
     responsible_user_id: Number(responsible) || l.responsible_user_id, text: `🧭 Директор: ${String(text).slice(0, 900)} ${CLOSE_RULE}` }]);
   return { id: r?._embedded?.tasks?.[0]?.id || null, lead: cleanName(l.name), due };
 }
+
+// ---------- v156: наблюдатель 24/7 (watch.js) — события amoCRM. Только чтение. ----------
+/** События: неразобранные и новые заявки без задачи, крупные отказы, просроченные задачи. Каждое с уникальным key. */
+export async function amoWatchEvents({ newMin = 30, lostMin = 2000, overdueH = 2 } = {}) {
+  const cr = await amoCreds();
+  if (!cr) return [];
+  crmDomain = cr.domain;
+  const now = nowSec(); const ev = [];
+  const users = await amoUsers(); const st = await allStatuses();
+  // 1) неразобранное
+  const uns = await amoGet(`/leads/unsorted?filter[created_at][from]=${now - 2 * DAY}&limit=100`).catch(() => null);
+  for (const u of uns?._embedded?.unsorted || []) {
+    if (now - (u.created_at || now) < newMin * 60) continue;
+    const l = u._embedded?.leads?.[0]; const ct = u._embedded?.contacts?.[0];
+    const src = u.metadata?.from || u.metadata?.service || u.category || '';
+    ev.push({ key: `unsorted:${u.uid}`, kind: 'lead', text: `📥 Неразобранная заявка ${Math.floor((now - u.created_at) / 60)} мин: ${cleanName(l?.name || ct?.name || 'без имени')}${src ? ` (${src})` : ''}${l?.id ? ` — ${leadLink(l.id)}` : ''}` });
+  }
+  // 2) новые сделки без задачи
+  const fresh = await all(`/leads?filter[created_at][from]=${now - DAY}`, 'leads', 4).catch(() => []);
+  const busy = fresh.length ? await openTaskLeads().catch(() => new Set()) : new Set();
+  for (const l of fresh) {
+    if (l.status_id === 142 || l.status_id === 143 || busy.has(l.id) || now - (l.created_at || now) < newMin * 60) continue;
+    const stage = st.get(`${l.pipeline_id}:${l.status_id}`) || '';
+    if (!/нов|неразоб/i.test(stage)) continue;
+    ev.push({ key: `newlead:${l.id}`, kind: 'lead', text: `🆕 Новая сделка без задачи ${Math.floor((now - l.created_at) / 60)} мин: ${cleanName(l.name)} — ${stage} — отв. ${users.get(l.responsible_user_id) || '?'} — ${leadLink(l.id)}` });
+  }
+  // 3) крупные отказы за сутки
+  const lost = await all(`/leads?filter[closed_at][from]=${now - DAY}&filter[statuses][0][status_id]=143`, 'leads', 4).catch(() => []);
+  for (const l of lost) {
+    if (l.status_id !== 143 || (Number(l.price) || 0) < lostMin) continue;
+    const f = (l.custom_fields_values || []).find((x) => x.field_id === F_LOSS);
+    ev.push({ key: `lost:${l.id}`, kind: 'info', text: `❌ Отказ ${lei(l.price)}: ${cleanName(l.name)} — причина: ${f?.values?.[0]?.value || 'не указана'} — отв. ${users.get(l.responsible_user_id) || '?'} — ${leadLink(l.id)}` });
+  }
+  // 4) просроченные задачи (больше overdueH часов, за последние 3 дня)
+  const tasks = await all(`/tasks?filter[is_completed]=0&filter[complete_till][from]=${now - 3 * DAY}&filter[complete_till][to]=${now - overdueH * 3600}`, 'tasks', 4).catch(() => []);
+  const leads = await leadsByIds(tasks.filter((t) => t.entity_type === 'leads').map((t) => t.entity_id)).catch(() => new Map());
+  for (const t of tasks) {
+    const l = leads.get(t.entity_id);
+    ev.push({ key: `overdue:${t.id}`, kind: 'task', text: `⏰ Задача просрочена на ${Math.floor((now - t.complete_till) / 3600)} ч: ${cleanName(l?.name || '')} — «${String(t.text || '').slice(0, 90)}» — отв. ${users.get(t.responsible_user_id) || '?'}${l ? ` — ${leadLink(l.id)}` : ''}` });
+  }
+  return ev;
+}

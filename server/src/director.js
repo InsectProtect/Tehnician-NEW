@@ -29,7 +29,7 @@ function lp(d = new Date()) {
 const lei = (v) => `${Math.round(Number(v) || 0).toLocaleString('ru-RU').replace(/\s/g, ' ')} лей`;
 const hm = (iso) => new Intl.DateTimeFormat('ru-RU', { timeZone: TZ, hour: '2-digit', minute: '2-digit' }).format(new Date(iso));
 
-export function initDirector({ db, route, must, getSetting, setSetting, audit, sales, createJob, zonedIso }) {
+export function initDirector({ db, route, must, getSetting, setSetting, audit, sales, watch, createJob, zonedIso }) {
   const nowIso = () => new Date().toISOString();
   const cfg = async () => ({ plan: 230000, ...((await getSetting('dir_cfg', null)) || {}) });
 
@@ -112,7 +112,14 @@ export function initDirector({ db, route, must, getSetting, setSetting, audit, s
       return [`Незакрытых актов дольше 3 часов: ${open.length}${open.length ? ': ' + open.map((x) => `${x.name || '?'} — ${x.company_name || ''} с ${hm(x.started_at)}`).join('; ') : ''}.`,
         `Заявок на сегодня-завтра без техника: ${noTech[0]?.n || 0}.`].join('\n');
     }));
-    parts.push(await section('== ЗВОНКИ АТС (присылает расписание с ноутбука) ==', async () => {
+    if (watch) parts.push(await section('== СОБЫТИЯ НАБЛЮДАТЕЛЯ ЗА СУТКИ (amoCRM, таблица Ip 2026, АТС) ==', () => watch.digest(24)));
+    parts.push(await section('== ЗВОНКИ АТС ЗА СУТКИ (вебхук Moldcell) ==', async () => {
+      const c = await db.query('SELECT dir, status, phone FROM pbx_calls WHERE at >= $1', [new Date(Date.now() - 864e5).toISOString()]);
+      if (!c.length) return 'Звонков с АТС не поступало (вебхук ещё не подключён или звонков не было) — не делай выводов о звонках.';
+      const n = (f) => c.filter(f).length;
+      return `Всего ${c.length}: входящих ${n((x) => x.dir !== 'out')}, исходящих ${n((x) => x.dir === 'out')}, пропущенных ${n((x) => x.status === 'missed')}.`;
+    }));
+    parts.push(await section('== ЗВОНКИ АТС (сводка с ноутбука, если была) ==', async () => {
       const f = await db.query("SELECT text, created_at FROM dir_feed WHERE kind = 'ats' AND created_at >= $1 ORDER BY created_at DESC LIMIT 3", [new Date(Date.now() - 36 * 3600e3).toISOString()]);
       return f.length ? f.map((x) => `[${hm(x.created_at)}] ${x.text}`).join('\n\n').slice(0, 3000) : 'Свежих данных АТС нет (не делай выводов о звонках АТС).';
     }));

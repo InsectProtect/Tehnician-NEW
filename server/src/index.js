@@ -42,6 +42,7 @@ import { handleMgrCommand, initMgrWatch, watchTest, watchTestCleanup, amoPing } 
 import { initAssistant, assistantAllowed } from './assistant.js';
 import { initDispatch } from './dispatch.js';
 import { initDirector } from './director.js';
+import { initWatch } from './watch.js';
 import { botEnabled, sendMessage, sendPhotos, discoverChats, escHtml, setWebhook, webhookSecret, chatTitle } from './tgbot.js';
 import { visitReportHtml } from './pages.js';
 import { importClients, searchLocalClients, getLocalClient, createClient } from './clients.js';
@@ -5055,8 +5056,10 @@ const sales = initSales({ db, route, must, str, uid, now, getSetting, setSetting
 // ежедневный обход amoCRM: задачи «Связаться» + сообщение менеджеру от бота (mgrbot.js, v123)
 const mgrWatch = initMgrWatch({ db, getSetting, setSetting });
 const dispatch = initDispatch({ db, getSetting, audit, isAllowed: assistantAllowed, makeTasks: (plan, who, techs) => tasksFromPlan(plan, who, techs) });
+// v156: наблюдатель 24/7 — amoCRM, таблица «Ip 2026», АТС (вебхук)
+const watch = initWatch({ db, route, must, getSetting, setSetting, audit, publicBase });
 // v154: ИИ-директор — сводки владельцу утром/вечером, советы с кнопкой, обучение на правилах и решениях
-const director = initDirector({ db, route, must, getSetting, setSetting, audit, sales,
+const director = initDirector({ db, route, must, getSetting, setSetting, audit, sales, watch,
   zonedIso: (y, m, d, h, mi) => zonedIso(y, m, d, h, mi, TZN),
   createJob: async (author, tg, f) => {
     const [u] = await db.query("SELECT tg_id, name, role FROM users WHERE tg_id = $1 AND status = 'active'", [String(tg)]);
@@ -7272,6 +7275,7 @@ async function handleCallback(q) {
   if (await car.handleCallback(q)) return;
   if (await dispatch.onCallback(q)) return;
   if (await director.onCallback(q)) return;
+  if (await watch.onCallback(q)) return;
   if (await assistant.onCallback(q)) return;
   if (data.startsWith('anok:') || data.startsWith('anno:')) {
     if (!(await isAdminTg(q.from?.id))) return answerCallback(q.id, 'Только администратор');
@@ -7846,7 +7850,12 @@ async function readBody(req) {
     chunks.push(c);
   }
   if (!size) return {};
-  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new HttpError(400, 'Некорректный JSON'); }
+  const raw = Buffer.concat(chunks).toString('utf8');
+  try { return JSON.parse(raw); } catch {
+    // v156: вебхуки АТС иногда шлют form-urlencoded
+    if (/^[^{[]/.test(raw.trim()) && raw.includes('=')) return Object.fromEntries(new URLSearchParams(raw));
+    throw new HttpError(400, 'Некорректный JSON');
+  }
 }
 
 const MIME = {
