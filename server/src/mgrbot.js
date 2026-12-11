@@ -712,14 +712,14 @@ async function docContractQueue(db) {
   if (!db) return [];
   const t0 = todayStart();
   const from = ymd(t0 - 30 * DAY); const to = ymd(t0 + 30 * DAY);
-  const rows = await db.query('SELECT * FROM contract_docs WHERE until >= ? AND until <= ? ORDER BY until', [from, to]).catch(() => []);
+  const rows = await db.query('SELECT * FROM contract_docs WHERE until >= $1 AND until <= $2 ORDER BY until', [from, to]).catch(() => []);
   const today = ymd(nowSec());
   const out = [];
   for (const r of rows) {
     let leadId = Number(r.lead_id) || null;
     if (!leadId && (!r.lead_checked || r.lead_checked < ymd(nowSec() - 7 * DAY))) {
       leadId = await leadForContract(r).catch(() => null);
-      await db.query('UPDATE contract_docs SET lead_id = ?, lead_checked = ? WHERE doc_id = ?', [leadId ? String(leadId) : '', today, r.doc_id]).catch(() => {});
+      await db.query('UPDATE contract_docs SET lead_id = $1, lead_checked = $2 WHERE doc_id = $3', [leadId ? String(leadId) : '', today, r.doc_id]).catch(() => {});
     }
     if (leadId) out.push({ leadId, row: r });
   }

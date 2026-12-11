@@ -4964,15 +4964,15 @@ async function saveContractDocs(items) {
   for (const it of (Array.isArray(items) ? items : []).slice(0, 3000)) {
     const id = String(it.id || it.doc_id || '').slice(0, 80); const until = String(it.until || '').slice(0, 10);
     if (!id || !/^\d{4}-\d{2}-\d{2}$/.test(until)) continue;
-    const prev = (await db.query('SELECT doc_id, until, client FROM contract_docs WHERE doc_id = ?', [id]))[0];
+    const prev = (await db.query('SELECT doc_id, until, client FROM contract_docs WHERE doc_id = $1', [id]))[0];
     const vals = [String(it.no || '').slice(0, 30), String(it.client || '').slice(0, 200), String(it.signed || '').slice(0, 10), until, String(it.tel || '').slice(0, 30)];
     if (prev) {
       const reset = prev.until !== until || prev.client !== vals[1];
-      await db.query(`UPDATE contract_docs SET no = ?, client = ?, signed = ?, until = ?, tel = ?, updated_at = ?${reset ? ", lead_id = '', lead_checked = ''" : ''} WHERE doc_id = ?`, [...vals, now, id]);
-    } else await db.query('INSERT INTO contract_docs (doc_id, no, client, signed, until, tel, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [id, ...vals, now]);
+      await db.query(`UPDATE contract_docs SET no = $1, client = $2, signed = $3, until = $4, tel = $5, updated_at = $6${reset ? ", lead_id = '', lead_checked = ''" : ''} WHERE doc_id = $7`, [...vals, now, id]);
+    } else await db.query('INSERT INTO contract_docs (doc_id, no, client, signed, until, tel, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7)', [id, ...vals, now]);
     saved++;
   }
-  const total = (await db.query('SELECT COUNT(*) AS n FROM contract_docs'))[0]?.n || 0;
+  const total = Number((await db.query('SELECT COUNT(*) AS n FROM contract_docs'))[0]?.n || 0);
   await setSetting('contract_docs_sync', { at: now, saved, total });
   return { saved, total };
 }
@@ -4994,8 +4994,8 @@ route('GET', '/api/admin/contract-docs', async ({ user, query }) => {
   must(user.isOwner, 403, 'Только главный администратор');
   const days = Math.min(365, Number(query.get('days')) || 60);
   const t = new Date(); const from = new Date(t.getTime() - 30 * 864e5).toISOString().slice(0, 10); const to = new Date(t.getTime() + days * 864e5).toISOString().slice(0, 10);
-  const rows = await db.query('SELECT * FROM contract_docs WHERE until >= ? AND until <= ? ORDER BY until', [from, to]);
-  const total = (await db.query('SELECT COUNT(*) AS n FROM contract_docs'))[0]?.n || 0;
+  const rows = await db.query('SELECT * FROM contract_docs WHERE until >= $1 AND until <= $2 ORDER BY until', [from, to]);
+  const total = Number((await db.query('SELECT COUNT(*) AS n FROM contract_docs'))[0]?.n || 0);
   return { total, last_sync: await getSetting('contract_docs_sync'), hook: `/api/hooks/contracts/${await contractHookToken()}`, items: rows };
 }, { access: 'admin', pin: false });
 
