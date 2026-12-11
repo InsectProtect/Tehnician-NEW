@@ -4954,8 +4954,37 @@ route('POST', '/api/admin/mgr-watch/test/cleanup', async ({ user, body }) => {
 // v163: «поток» задач Ирине — предпросмотр (dry) или запуск сейчас (force), только главный админ.
 route('POST', '/api/admin/mgr-flow/run', async ({ user, body }) => {
   must(user.isOwner, 403, 'Только главный администратор');
-  const r = await runFlow({ getSetting, setSetting, force: true, dry: body?.dry !== false, ignoreOpen: Boolean(body?.ignore_open) });
+  const r = await runFlow({ db, getSetting, setSetting, force: true, dry: body?.dry !== false, ignoreOpen: Boolean(body?.ignore_open) });
   return { ...r, picked: Array.isArray(r.picked) ? r.picked.length : r.picked, state: await getSetting('mgr_flow') };
+}, { access: 'admin', pin: false });
+
+// v165: договоры из Google Документов («valabil până la») — загрузка списка (владелец, pin:false; шлёт расписание Claude на компьютере)
+route('POST', '/api/admin/contract-docs', async ({ user, body }) => {
+  must(user.isOwner, 403, 'Только главный администратор');
+  const items = Array.isArray(body?.items) ? body.items.slice(0, 2000) : [];
+  const now = new Date().toISOString(); let saved = 0;
+  for (const it of items) {
+    const id = String(it.id || it.doc_id || '').slice(0, 80); const until = String(it.until || '').slice(0, 10);
+    if (!id || !/^\d{4}-\d{2}-\d{2}$/.test(until)) continue;
+    const prev = (await db.query('SELECT doc_id, until, client FROM contract_docs WHERE doc_id = ?', [id]))[0];
+    const vals = [String(it.no || '').slice(0, 30), String(it.client || '').slice(0, 200), String(it.signed || '').slice(0, 10), until, String(it.tel || '').slice(0, 30)];
+    if (prev) {
+      const reset = prev.until !== until || prev.client !== vals[1];
+      await db.query(`UPDATE contract_docs SET no = ?, client = ?, signed = ?, until = ?, tel = ?, updated_at = ?${reset ? ", lead_id = '', lead_checked = ''" : ''} WHERE doc_id = ?`, [...vals, now, id]);
+    } else await db.query('INSERT INTO contract_docs (doc_id, no, client, signed, until, tel, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [id, ...vals, now]);
+    saved++;
+  }
+  const total = (await db.query('SELECT COUNT(*) AS n FROM contract_docs'))[0]?.n || 0;
+  if (saved) await audit(user, 'Договоры из документов', `${saved} шт.`).catch?.(() => {});
+  return { saved, total };
+}, { access: 'admin', pin: false });
+route('GET', '/api/admin/contract-docs', async ({ user, query }) => {
+  must(user.isOwner, 403, 'Только главный администратор');
+  const days = Math.min(365, Number(query.get('days')) || 60);
+  const t = new Date(); const from = new Date(t.getTime() - 30 * 864e5).toISOString().slice(0, 10); const to = new Date(t.getTime() + days * 864e5).toISOString().slice(0, 10);
+  const rows = await db.query('SELECT * FROM contract_docs WHERE until >= ? AND until <= ? ORDER BY until', [from, to]);
+  const total = (await db.query('SELECT COUNT(*) AS n FROM contract_docs'))[0]?.n || 0;
+  return { total, items: rows };
 }, { access: 'admin', pin: false });
 
 // ---------- Telegram webhook ----------

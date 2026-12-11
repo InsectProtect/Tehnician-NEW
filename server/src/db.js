@@ -551,6 +551,8 @@ const MIGRATIONS = [
   "CREATE TABLE IF NOT EXISTS dir_runs (id TEXT PRIMARY KEY, slot TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)",
   "CREATE TABLE IF NOT EXISTS dir_actions (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, type TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}', text TEXT NOT NULL, why TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'new', msg_id TEXT NOT NULL DEFAULT '', ask_msg_id TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, decided_at TEXT)",
   "CREATE TABLE IF NOT EXISTS dir_feed (id TEXT PRIMARY KEY, kind TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL)",
+  // v165: договоры из Google Документов («valabil până la») — для потока задач менеджеру
+  "CREATE TABLE IF NOT EXISTS contract_docs (doc_id TEXT PRIMARY KEY, no TEXT NOT NULL DEFAULT '', client TEXT NOT NULL DEFAULT '', signed TEXT NOT NULL DEFAULT '', until TEXT NOT NULL DEFAULT '', tel TEXT NOT NULL DEFAULT '', lead_id TEXT NOT NULL DEFAULT '', lead_checked TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL)",
   "CREATE TABLE IF NOT EXISTS dispatch_plans (id TEXT PRIMARY KEY, day TEXT NOT NULL, by_tg TEXT NOT NULL, plan TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new', created_at TEXT NOT NULL, decided_by TEXT, decided_at TEXT)",
 ];
 

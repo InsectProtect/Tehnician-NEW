@@ -683,8 +683,56 @@ async function userOpenToday(userId) {
   return tasks.filter((t) => Number(t.responsible_user_id) === Number(userId));
 }
 
+
+// ---------- v165: договоры из Google Документов (таблица contract_docs) ----------
+const stripCo = (s) => String(s || '').replace(/[«»"“”„'’`,]/g, ' ').replace(/\b(s\.?\s?r\.?\s?l\.?|s\.?\s?a\.?|s\.?\s?c\.?|i\.?\s?i\.?|ip|srl|sa|sc|ооо)\b/gi, ' ').replace(/\s+/g, ' ').trim();
+/** Сделка клиента договора: компания amoCRM по названию → её последняя сделка; иначе поиск сделок по названию/телефону. */
+async function leadForContract(row) {
+  const name = stripCo(row.client);
+  if (name.length >= 3) {
+    const r = await amoGet(`/companies?query=${encodeURIComponent(name)}&limit=5&with=leads`).catch(() => null);
+    const cs = r?._embedded?.companies || [];
+    const best = cs.find((c) => norm(stripCo(c.name)) === norm(name)) || (cs.length === 1 ? cs[0] : null);
+    const ids = (best?._embedded?.leads || []).map((l) => l.id).sort((a, b) => b - a);
+    if (ids.length) return ids[0];
+    const lr = await amoGet(`/leads?query=${encodeURIComponent(name)}&limit=5`).catch(() => null);
+    const ls = (lr?._embedded?.leads || []).sort((a, b) => b.id - a.id);
+    if (ls.length) return ls[0].id;
+  }
+  const digits = String(row.tel || '').replace(/\D/g, '').slice(-8);
+  if (digits.length === 8) {
+    const lr = await amoGet(`/leads?query=${digits}&limit=5`).catch(() => null);
+    const ls = (lr?._embedded?.leads || []).sort((a, b) => b.id - a.id);
+    if (ls.length) return ls[0].id;
+  }
+  return null;
+}
+const ymdOf = (s) => String(s || '').slice(0, 10);
+async function docContractQueue(db) {
+  if (!db) return [];
+  const t0 = todayStart();
+  const from = ymd(t0 - 30 * DAY); const to = ymd(t0 + 30 * DAY);
+  const rows = await db.query('SELECT * FROM contract_docs WHERE until >= ? AND until <= ? ORDER BY until', [from, to]).catch(() => []);
+  const today = ymd(nowSec());
+  const out = [];
+  for (const r of rows) {
+    let leadId = Number(r.lead_id) || null;
+    if (!leadId && (!r.lead_checked || r.lead_checked < ymd(nowSec() - 7 * DAY))) {
+      leadId = await leadForContract(r).catch(() => null);
+      await db.query('UPDATE contract_docs SET lead_id = ?, lead_checked = ? WHERE doc_id = ?', [leadId ? String(leadId) : '', today, r.doc_id]).catch(() => {});
+    }
+    if (leadId) out.push({ leadId, row: r });
+  }
+  if (!out.length) return [];
+  const leads = await leadsByIds(out.map((x) => x.leadId));
+  const fmt = (d) => d.split('-').reverse().join('.');
+  return out.filter((x) => leads.get(x.leadId)).map(({ leadId, row }) => ({
+    lead: leads.get(leadId), kind: 'contract', price: Number(leads.get(leadId).price) || 0,
+    reason: `${ymdOf(row.until) < today ? 'Договор истёк' : 'Договор кончается'} ${fmt(row.until)}${row.no ? ` (№${row.no})` : ''} — продлить`,
+    say: 'Ваш договор заканчивается — продлеваем на год на тех же условиях? Сразу запишу на обработку.' }));
+}
 /** v164: кандидаты потока — по очереди договоры (±30 дн.), повторная обработка по графику (срок прошёл), новые обращения. */
-async function flowCandidates(state, limit) {
+async function flowCandidates(state, limit, db = null) {
   const open = await openTaskLeads();
   const recent = state.leads || {};
   const cut = ymd(nowSec() - 30 * DAY);
@@ -708,7 +756,8 @@ async function flowCandidates(state, limit) {
       say: 'Подошёл срок плановой обработки — чтобы вредители не вернулись. Какой день вам удобен на этой неделе?' }));
   const fresh = (await watchCandidates()).filter((c) => c.kind === 'new');
   const byPrice = (a, b) => b.price - a.price;
-  const queues = [contracts.sort(byPrice), repeat.sort((a, b) => b.price - a.price || a.overdue - b.overdue), fresh.sort(byPrice)];
+  const docs = await docContractQueue(db).catch((e) => { console.error('contract docs:', e.message); return []; });
+  const queues = [[...docs, ...contracts.sort(byPrice)], repeat.sort((a, b) => b.price - a.price || a.overdue - b.overdue), fresh.sort(byPrice)];
   const seen = new Set(); const out = [];
   const idx = [0, 0, 0];
   while (out.length < limit && queues.some((q, i) => idx[i] < q.length)) {
@@ -723,7 +772,7 @@ async function flowCandidates(state, limit) {
   return out;
 }
 
-export async function runFlow({ getSetting, setSetting, force = false, dry = false, ignoreOpen = false } = {}) {
+export async function runFlow({ db = null, getSetting, setSetting, force = false, dry = false, ignoreOpen = false } = {}) {
   if (flowRunning || !(await amoReady())) return { skipped: 'busy_or_no_amo' };
   const p = localParts(nowSec());
   const today = `${p.y}-${pad(p.m)}-${pad(p.d)}`;
@@ -746,7 +795,7 @@ export async function runFlow({ getSetting, setSetting, force = false, dry = fal
     const left = FLOW_DAY_MAX - (st.added || 0);
     if (left <= 0) return { skipped: 'day_max', added: st.added };
     const watch = (await getSetting('mgr_watch')) || {};
-    const picked = await flowCandidates(watch, Math.min(FLOW_BATCH, left));
+    const picked = await flowCandidates(watch, Math.min(FLOW_BATCH, left), db);
     if (!picked.length) {
       if (!st.empty && !dry) {
         st.empty = true; await setSetting('mgr_flow', st);
