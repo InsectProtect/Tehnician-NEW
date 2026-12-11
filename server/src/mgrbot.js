@@ -708,11 +708,20 @@ async function leadForContract(row) {
   return null;
 }
 const ymdOf = (s) => String(s || '').slice(0, 10);
+const DOC_BACK_DAYS = Number(process.env.FLOW_DOC_BACK_DAYS || 180);
 async function docContractQueue(db) {
   if (!db) return [];
   const t0 = todayStart();
-  const from = ymd(t0 - 30 * DAY); const to = ymd(t0 + 30 * DAY);
-  const rows = await db.query('SELECT * FROM contract_docs WHERE until >= $1 AND until <= $2 ORDER BY until', [from, to]).catch(() => []);
+  const from = ymd(t0 - DOC_BACK_DAYS * DAY); const to = ymd(t0 + 30 * DAY);
+  const all = await db.query('SELECT * FROM contract_docs').catch(() => []);
+  // Клиент уже продлил: есть другой договор того же клиента с более поздней датой — этот пропускаем.
+  const key = (c) => norm(stripCo(c));
+  const latest = new Map();
+  for (const r of all) { const k = key(r.client); if (k.length >= 3 && (!latest.has(k) || r.until > latest.get(k))) latest.set(k, r.until); }
+  const seen = new Set();
+  const rows = all.filter((r) => r.until >= from && r.until <= to).sort((a, b) => (a.until < b.until ? 1 : -1))
+    .filter((r) => { const k = key(r.client); if (k.length >= 3) { if (latest.get(k) > r.until || seen.has(k)) return false; seen.add(k); } return true; })
+    .sort((a, b) => (a.until < b.until ? -1 : 1));
   const today = ymd(nowSec());
   const out = [];
   for (const r of rows) {
