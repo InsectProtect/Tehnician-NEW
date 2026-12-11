@@ -792,6 +792,10 @@ async function flowCandidates(state, limit, db = null) {
 }
 
 const FLOW_REFILL_AT = Number(process.env.FLOW_REFILL_AT ?? 2);
+// v169: меньше сообщений Ирине. FLOW_NOTIFY: first (по умолч. — один список в день), all (каждая пачка), off (без сообщений)
+const FLOW_NOTIFY = String(process.env.FLOW_NOTIFY || 'first');
+const FLOW_NUDGE_MAX = Number(process.env.FLOW_NUDGE_MAX ?? 2);
+const localDay = (sec) => { const q = localParts(sec); return `${q.y}-${pad(q.m)}-${pad(q.d)}`; };
 export async function runFlow({ db = null, getSetting, setSetting, force = false, dry = false, ignoreOpen = false } = {}) {
   if (flowRunning || !(await amoReady())) return { skipped: 'busy_or_no_amo' };
   const p = localParts(nowSec());
@@ -801,13 +805,14 @@ export async function runFlow({ db = null, getSetting, setSetting, force = false
   flowRunning = true;
   try {
     let st = (await getSetting('mgr_flow')) || {};
-    if (st.day !== today) st = { day: today, added: 0, batches: 0, empty: false };
+    if (st.day !== today) st = { day: today, added: 0, batches: 0, empty: false, nudges: 0, listed: false };
     const open = ignoreOpen && dry ? [] : await userOpenToday(FLOW_USER);
     const late = open.filter((t) => t.complete_till < nowSec() - 3600);
     // v167: новых добавляем, когда закрыта большая часть (открыто ≤ FLOW_REFILL_AT) и нет просроченных > 1 ч
     if (late.length || open.length > FLOW_REFILL_AT) {
-      if (late.length && !dry && (!st.nudged || Date.parse(st.nudged) < Date.now() - 2 * 3600e3)) {
-        st.nudged = new Date().toISOString(); await setSetting('mgr_flow', st);
+      // v169: торопим не чаще FLOW_NUDGE_MAX (2) раз в день и не чаще раза в 3 ч
+      if (late.length && !dry && (st.nudges || 0) < FLOW_NUDGE_MAX && (!st.nudged || Date.parse(st.nudged) < Date.now() - 3 * 3600e3)) {
+        st.nudged = new Date().toISOString(); st.nudges = (st.nudges || 0) + 1; await setSetting('mgr_flow', st);
         await sendMessage(FLOW_TG, `⏰ Просрочено задач в amoCRM: <b>${late.length}</b> (открыто на сегодня — ${open.length}). Закройте их, пожалуйста, — как только большая часть будет сделана, я сразу добавлю следующих клиентов.`).catch(() => {});
       }
       return { open: open.length, late: late.length, skipped: late.length ? 'late' : 'has_open' };
@@ -817,10 +822,7 @@ export async function runFlow({ db = null, getSetting, setSetting, force = false
     const watch = (await getSetting('mgr_watch')) || {};
     const picked = await flowCandidates(watch, Math.min(Math.max(1, FLOW_BATCH - open.length), left), db);
     if (!picked.length) {
-      if (!st.empty && !dry) {
-        st.empty = true; await setSetting('mgr_flow', st);
-        await sendMessage(FLOW_TG, 'Новых клиентов для звонка сейчас нет — проверю ещё через 10 минут.').catch(() => {});
-      }
+      if (!st.empty && !dry) { st.empty = true; await setSetting('mgr_flow', st); } // v169: без сообщения Ирине
       return { picked: 0 };
     }
     const contacts = await contactsByIds(picked.map((c) => firstContact(c.lead)));
@@ -835,8 +837,12 @@ export async function runFlow({ db = null, getSetting, setSetting, force = false
     for (const c of picked) { leadsMark[c.lead.id] = today; if (firstContact(c.lead)) leadsMark[`c${firstContact(c.lead)}`] = today; }
     await setSetting('mgr_watch', { ...watch, leads: leadsMark });
     st = { ...st, added: (st.added || 0) + ids.length, batches: (st.batches || 0) + 1, empty: false, last: new Date().toISOString() };
+    // v169: список в бот — только один раз в день (если утренний обход уже прислал список — молча, задачи видны в amoCRM)
+    const listSentToday = st.listed || (watch.last?.at && localDay(Date.parse(watch.last.at) / 1000) === today);
+    const notify = FLOW_NOTIFY === 'all' || (FLOW_NOTIFY === 'first' && !listSentToday);
+    if (notify) st.listed = true;
     await setSetting('mgr_flow', st);
-    await sendLong(FLOW_TG, html).catch((e) => console.error('flow send', e.message));
+    if (notify) await sendLong(FLOW_TG, html).catch((e) => console.error('flow send', e.message));
     return { picked: picked.length, tasks: ids.length, added_today: st.added };
   } finally {
     flowRunning = false;
