@@ -59,6 +59,8 @@ const DEFAULT_CFG = {
   scheme: 'percent',
   // v105: бонус за перевыполнение — растёт от 100% до `to` % плана (110% из 130% → треть суммы), выше `to` — вся сумма
   over: { on: false, amount: 3000, to: 130 },
+  // v171: бонусы за ступени плана — при 50% и при 80% (суммы задаёт владелец); суммируются: при 80% — обе
+  milestones: [{ pct: 50, on: false, amount: 0 }, { pct: 80, on: false, amount: 0 }],
   crit: { below: 60, cut: 40 },
   structure: [{ id: 'b2c', label: 'B2C разовые выезды', share: 23 }, { id: 'b2b_new', label: 'B2B новые договоры', share: 20 }, { id: 'b2b_port', label: 'B2B портфель абонентов', share: 57 }],
   supers: Object.fromEntries(Object.entries(SUPERS).map(([id, s]) => [id, { on: true, amount: s.amount, param: s.param }])),
@@ -87,6 +89,11 @@ export function overBonus(cfg, pct) {
   const O = cfg.over || {};
   if (!O.on || !(O.amount > 0) || pct <= 100) return 0;
   return Math.round(O.amount * Math.min(1, (pct - 100) / Math.max(1, (O.to || 130) - 100)));
+}
+/** v171: бонусы за ступени плана (50%, 80%…) — каждая достигнутая ступень платится, суммы складываются. */
+export function milestoneBonus(cfg, pct) {
+  const hit = (cfg.milestones || []).filter((m) => m.on && m.amount > 0 && pct >= m.pct);
+  return { total: hit.reduce((s, m) => s + m.amount, 0), hit: hit.map((m) => ({ pct: m.pct, amount: m.amount })) };
 }
 export function kpiBonus(cfg, pct, revenue = null, plan = null) {
   const B = cfg.bonus || {};
@@ -186,6 +193,7 @@ export function initSales(ctx) {
     out.over = { on: Boolean(c.over?.on), amount: clamp(Math.round(num(c.over?.amount, d.over.amount)), 0, 1000000), to: clamp(Math.round(num(c.over?.to, d.over.to)), 101, 1000) };
     out.bonus = { on: c.bonus?.on !== undefined ? Boolean(c.bonus.on) : d.bonus.on, amount: clamp(Math.round(num(c.bonus?.amount, d.bonus.amount)), 0, 1000000), mode: c.bonus?.mode === 'pct' ? 'pct' : 'fixed', min: clamp(Math.round(num(c.bonus?.min, 0)), 0, 100000000) };
     out.scheme = c.scheme === 'fixed' ? 'fixed' : 'percent';
+    out.milestones = (Array.isArray(c.milestones) ? c.milestones : d.milestones).map((m) => ({ pct: clamp(Math.round(num(m.pct)), 1, 99), on: Boolean(m.on), amount: clamp(Math.round(num(m.amount)), 0, 1000000) })).sort((a, b) => a.pct - b.pct).slice(0, 5);
     out.crit = { below: num(c.crit?.below, d.crit.below), cut: clamp(num(c.crit?.cut, d.crit.cut), 0, 100) };
     out.structure = (Array.isArray(c.structure) ? c.structure : d.structure).map((s) => ({ id: String(s.id || '').slice(0, 30), label: String(s.label || '').slice(0, 60), share: clamp(num(s.share), 0, 100) })).slice(0, 8);
     out.supers = Object.fromEntries(Object.entries(SUPERS).map(([id, s]) => {
@@ -305,7 +313,8 @@ export function initSales(ctx) {
     if (gr && cfg.scheme !== 'fixed' && pct >= 100 && premium < gr.amount) { topup = gr.amount - premium; premium = gr.amount; }
     const guarantee = gr ? { ...gr, topup: Math.round(topup), applied: pct >= 100 } : null;
     const over = overBonus(cfg, pct);
-    const bonus = kpiBonus(cfg, pct, revenue, plan) + over;
+    const ms = milestoneBonus(cfg, pct);
+    const bonus = kpiBonus(cfg, pct, revenue, plan) + over + ms.total;
     // супербонусы
     const S = cfg.supers; const sup = [];
     const add = (id, count, note) => { if (S[id]?.on && count > 0) sup.push({ id, label: SUPERS[id].label, count, amount: S[id].amount, total: S[id].amount * count, note }); };
@@ -340,23 +349,23 @@ export function initSales(ctx) {
     // v101: ориентир — сколько получит при 100% плана и всех KPI на цели (K_KPI = 1), без супербонусов и штрафов
     const k100 = cfg.ladder.reduce((acc, [p, k]) => (100 >= p ? k : acc), 0);
     const tPremium = cfg.scheme === 'fixed' ? 0 : Math.max(100 < cfg.cutoff ? 0 : plan * (cfg.rate / 100) * 1 * k100, gr?.amount || 0);
-    const tBonus = kpiBonus(cfg, 100, plan, plan);
+    const tBonus = kpiBonus(cfg, 100, plan, plan) + milestoneBonus(cfg, 100).total;
     const target = { salary: cfg.salary, premium: Math.round(tPremium), bonus: tBonus, k: k100, total: Math.round(cfg.salary + tPremium + tBonus) };
     return {
       month: ym, plan, revenue: Math.round(revenue), pct: r2(pct), kkpi: r2(kkpi), k: kLadder, below_cutoff: pct < cfg.cutoff, critical,
-      target, guarantee, over, kkpi_exact: kkpi, premium: Math.round(premium), bonus, supers: sup, supers_total: supers, fine: Math.round(fine), penalties, strikes, salary: cfg.salary, total: Math.round(total), kpis, structure,
+      target, guarantee, over, milestones: ms.hit, milestones_total: ms.total, kkpi_exact: kkpi, premium: Math.round(premium), bonus, supers: sup, supers_total: supers, fine: Math.round(fine), penalties, strikes, salary: cfg.salary, total: Math.round(total), kpis, structure,
       auto: { revenue: Math.round(auto.revenue), revenue_b2c: Math.round(auto.revenue_b2c), revenue_b2b: Math.round(auto.revenue_b2b), done: auto.done, calls: auto.calls, reached: auto.reached, deals: auto.deals, subs: auto.subs, b2b_new: auto.b2b_new, tasks: auto.tasks, tasks_bad: auto.tasks_bad, pings: auto.pings },
     };
   }
 
   /** «Что если»: сколько получит при 100 / 110 / 120 / 130 % плана с текущим K_KPI. */
   function whatIf(cfg, c) {
-    const steps = [...new Set([100, ...cfg.ladder.map(([p]) => p).filter((p) => p >= 100), ...(cfg.over?.on ? [cfg.over.to] : [])])].sort((a, b) => a - b).slice(0, 5);
+    const steps = [...new Set([...(cfg.milestones || []).filter((m) => m.on && m.amount > 0 && m.pct > c.pct).map((m) => m.pct), 100, ...cfg.ladder.map(([p]) => p).filter((p) => p >= 100), ...(cfg.over?.on ? [cfg.over.to] : [])])].sort((a, b) => a - b).slice(0, 5);
     return steps.map((p) => {
       const revenue = (c.plan * p) / 100;
       const k = cfg.ladder.reduce((acc, [lp2, kk]) => (p >= lp2 ? kk : acc), 0);
       const premium = cfg.scheme === 'fixed' ? 0 : Math.max(p < cfg.cutoff ? 0 : revenue * (cfg.rate / 100) * (c.kkpi_exact ?? c.kkpi) * k, p >= 100 ? c.guarantee?.amount || 0 : 0);
-      const bonus = kpiBonus(cfg, p, revenue, c.plan) + overBonus(cfg, p);
+      const bonus = kpiBonus(cfg, p, revenue, c.plan) + overBonus(cfg, p) + milestoneBonus(cfg, p).total;
       const kpiPay = premium + bonus + c.supers_total;
       const strikeCut = Math.round((kpiPay * (c.strikes?.pct || 0)) / 100);
       return { pct: p, revenue: Math.round(revenue), need: Math.max(0, Math.round(revenue - c.revenue)), premium: Math.round(premium), bonus, total: Math.max(0, Math.round(cfg.salary + kpiPay - c.fine - strikeCut)), reached: c.pct >= p };
@@ -422,7 +431,7 @@ export function initSales(ctx) {
     }
     return tips;
   }
-  const nextStep = (cfg, pct) => [...cfg.ladder.map(([p]) => p), ...(cfg.bonus.on ? [100] : []), ...(cfg.over?.on ? [cfg.over.to] : [])].filter((p) => p > pct).sort((a, b) => a - b)[0] ?? null;
+  const nextStep = (cfg, pct) => [...(cfg.milestones || []).filter((m) => m.on && m.amount > 0).map((m) => m.pct), ...cfg.ladder.map(([p]) => p), ...(cfg.bonus.on ? [100] : []), ...(cfg.over?.on ? [cfg.over.to] : [])].filter((p) => p > pct).sort((a, b) => a - b)[0] ?? null;
   const fmtVal = (v, unit) => (unit === 'MDL' ? lei(v) : `${Math.round(v * 10) / 10}${unit === '%' ? '%' : ` ${unit}`}`);
 
   // ---------- незаполненные заявки ----------
@@ -688,7 +697,7 @@ export function initSales(ctx) {
       month: ym, month_label: `${MONTHS_FULL[Number(ym.slice(5)) - 1]} ${ym.slice(0, 4)}`, calc: c, what_if: whatIf(cfg, c), tips: coachTips(cfg, c, ym, gaps.length), gaps,
       strikes_list: await strikesList(tg, ym),
       manual: manual.data, manual_at: manual.updated_at, manual_by: manual.updated_by,
-      cfg: { preset: cfg.preset, base_plan: cfg.base_plan, rate: cfg.rate, salary: cfg.salary, cutoff: cfg.cutoff, ladder: cfg.ladder, bonus: cfg.bonus, over: cfg.over, scheme: cfg.scheme, crit: cfg.crit, gap_fine: cfg.gap_fine,
+      cfg: { preset: cfg.preset, base_plan: cfg.base_plan, rate: cfg.rate, salary: cfg.salary, cutoff: cfg.cutoff, ladder: cfg.ladder, bonus: cfg.bonus, over: cfg.over, milestones: cfg.milestones, scheme: cfg.scheme, crit: cfg.crit, gap_fine: cfg.gap_fine,
         supers: Object.entries(cfg.supers).filter(([, v]) => v.on).map(([id, v]) => ({ id, label: SUPERS[id].label, amount: v.amount, param: v.param, hint: SUPERS[id].hint })),
         penalties: Object.entries(cfg.penalties || {}).filter(([, v]) => v.on).map(([id, v]) => ({ id, label: PENALTIES[id]?.label || id, amount: v.amount, param: v.param, hint: PENALTIES[id]?.hint || '' })) },
     };

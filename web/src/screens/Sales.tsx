@@ -3,7 +3,7 @@ import { AlertTriangle, ArrowLeft, Check, Flame, Lightbulb, Phone, PhoneCall, Ph
 import { api } from '../api';
 import { useConfig } from '../config';
 import { haptic } from '../telegram';
-import type { CallOutcome, MgrGame, MgrMe, SalesCfg, SalesCfgKpi, SalesDetail, SalesFull, SalesGap, SalesList, SalesSettings } from '../types';
+import type { CallOutcome, MgrGame, MgrMe, SalesCfg, SalesCfgKpi, SalesDetail, SalesFull, SalesGap, SalesList, SalesMilestone, SalesSettings } from '../types';
 import { Button, Chips, Collapse, Field, Input, Label, Segmented, Sheet, Spinner, Toggle, cx, useToast } from '../components/ui';
 import { FatBar, GameButton, Segments, XpChip } from '../components/game';
 import { playOnce } from '../sounds';
@@ -63,9 +63,10 @@ function PayoutCard({ d, title = 'К выплате за месяц' }: { d: Sal
     ['Оклад', c.salary],
     ...(d.cfg.scheme === 'fixed' ? [] : [['Премия', c.premium, c.below_cutoff ? `ниже порога ${d.cfg.cutoff}% плана — премии нет` : `${lei(c.revenue)} × ${dec(d.cfg.rate, 1)}% × K_KPI ${dec(c.kkpi)} × K ${dec(c.k)}${c.critical ? ` − ${d.cfg.crit.cut}% (критическое недовыполнение)` : ''}${c.guarantee?.topup ? ` · 🛡 гарантия ${lei(c.guarantee.amount)}: доплачено ${lei(c.guarantee.topup)}` : ''}`]] as [string, number, string?][]),
   ];
-  const kb = c.bonus - (c.over || 0);
+  const kb = c.bonus - (c.over || 0) - (c.milestones_total || 0);
   const fixedScheme = d.cfg.scheme === 'fixed';
   if (kb) lines.push([fixedScheme ? 'KPI (фикс)' : d.cfg.bonus.mode === 'pct' ? 'Бонус за KPI' : 'Бонус за 100% KPI', kb, fixedScheme ? `максимум ${lei(d.cfg.bonus.amount)} при 100% плана${d.cfg.bonus.min ? ` · рост от ${lei(d.cfg.bonus.min)}` : ''}` : d.cfg.bonus.mode === 'pct' ? `${lei(d.cfg.bonus.amount)} × ${pctS(Math.min(100, c.pct))} выполнения` : undefined]);
+  for (const m of c.milestones || []) lines.push([`🎯 Бонус за ${m.pct}% плана`, m.amount, `выполнено ${pctS(c.pct)}`]);
   if (c.over && d.cfg.over) lines.push(['🚀 За перевыполнение', c.over, `${pctS(c.pct)} плана · максимум ${lei(d.cfg.over.amount)} при ${d.cfg.over.to}%`]);
   for (const s of c.supers) lines.push([`🏆 ${s.label}${s.count > 1 ? ` × ${s.count}` : ''}`, s.total, s.note]);
   if (d.cfg.gap_fine > 0 && c.auto.tasks_bad > 0) lines.push(['Штраф: незаполненные заявки', -(d.cfg.gap_fine * c.auto.tasks_bad), `${c.auto.tasks_bad} шт.`]);
@@ -1104,6 +1105,27 @@ function ConfigEditor({ tg, d, list, onSaved }: { tg: string; d: SalesDetail; li
           )}
         </div>
       </Card>}
+
+      <Card>
+        <Eyebrow>🎯 Бонусы за ступени плана</Eyebrow>
+        <div className="flex flex-col gap-3">
+          {(c.milestones?.length ? c.milestones : [{ pct: 50, on: false, amount: 0 }, { pct: 80, on: false, amount: 0 }]).map((m, i, all) => {
+            const set = (patch: Partial<SalesMilestone>) => upd({ milestones: all.map((x, j) => (j === i ? { ...x, ...patch } : x)) });
+            return (
+              <div key={i} className="flex flex-col gap-2">
+                <Toggle label={`Бонус при ${m.pct}% плана`} checked={m.on} onChange={(v) => set({ on: v })} />
+                {m.on && (
+                  <div className="grid grid-cols-2 gap-3">
+                    {numF('Сумма, лей', m.amount, (x) => set({ amount: x }))}
+                    {numF('Ступень, % плана', m.pct, (x) => set({ pct: Math.min(99, Math.max(1, x)) }))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          <div className="text-[13px] leading-snug text-muted">Платится сверху, как только выручка дошла до ступени. Ступени складываются: при 80% — обе суммы.</div>
+        </div>
+      </Card>
 
       <Card>
         <Eyebrow>🚀 Бонус за перевыполнение</Eyebrow>
