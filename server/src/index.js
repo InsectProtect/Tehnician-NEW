@@ -4952,6 +4952,24 @@ route('POST', '/api/admin/mgr-watch/test/cleanup', async ({ user, body }) => {
 }, { access: 'admin', pin: false });
 
 // v163: «поток» задач Ирине — предпросмотр (dry) или запуск сейчас (force), только главный админ.
+// v170: выходные менеджера потока — задачи amoCRM и сообщения в эти дни не ставятся
+route('GET', '/api/admin/mgr-off', async ({ user }) => {
+  must(user.isOwner, 403, 'Только главный администратор');
+  return (await getSetting('mgr_off')) || { days: [] };
+}, { access: 'admin', pin: false });
+route('POST', '/api/admin/mgr-off', async ({ user, body }) => {
+  must(user.isOwner, 403, 'Только главный администратор');
+  const day = String(body?.day || '');
+  must(/^\d{4}-\d{2}-\d{2}$/.test(day), 400, 'day: ГГГГ-ММ-ДД');
+  const cur = (await getSetting('mgr_off')) || { days: [] };
+  const today = new Date(Date.now() - 2 * 864e5).toISOString().slice(0, 10);
+  let days = (cur.days || []).filter((d) => d >= today && d !== day);
+  if (body?.off !== false) days.push(day);
+  days.sort();
+  await setSetting('mgr_off', { days });
+  await audit(user, body?.off !== false ? 'Выходной менеджера (поток задач)' : 'Выходной менеджера снят', day);
+  return { days };
+}, { access: 'admin', pin: false });
 route('POST', '/api/admin/mgr-flow/run', async ({ user, body }) => {
   must(user.isOwner, 403, 'Только главный администратор');
   const r = await runFlow({ db, getSetting, setSetting, force: true, dry: body?.dry !== false, ignoreOpen: Boolean(body?.ignore_open) });

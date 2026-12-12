@@ -595,6 +595,12 @@ function watchMessage(picked, contacts, when = 'на сегодня') {
     'Все списки — /komandy'].join('\n');
 }
 
+// v170: выходной менеджера потока (setting `mgr_off` {days: [YYYY-MM-DD]}) — в этот день ни задач, ни сообщений ей.
+export async function flowOffDay(getSetting, day) {
+  const o = (await getSetting('mgr_off').catch(() => null)) || {};
+  return Array.isArray(o.days) && o.days.includes(day);
+}
+
 let watchRunning = false;
 /** Один обход. force — без проверки часа/дня (команда /obhod от владельца или админа). */
 export async function runWatch({ db, getSetting, setSetting, force = false, dry = false } = {}) {
@@ -603,6 +609,7 @@ export async function runWatch({ db, getSetting, setSetting, force = false, dry 
   const today = `${p.y}-${pad(p.m)}-${pad(p.d)}`;
   const state = (await getSetting('mgr_watch')) || {};
   if (!force && (!WATCH_ON || p.hh < WATCH_HOUR || state.day === today || new Date(Date.UTC(p.y, p.m - 1, p.d)).getUTCDay() === 0)) return { skipped: true };
+  if (!force && await flowOffDay(getSetting, today)) return { skipped: true, day_off: true };
   if (!force && !state.day) { await setSetting('mgr_watch', { ...state, day: today }); return { skipped: true, first: true }; } // первый запуск после деплоя — начинаем со следующего утра
   watchRunning = true;
   try {
@@ -802,6 +809,7 @@ export async function runFlow({ db = null, getSetting, setSetting, force = false
   const today = `${p.y}-${pad(p.m)}-${pad(p.d)}`;
   const sunday = new Date(Date.UTC(p.y, p.m - 1, p.d)).getUTCDay() === 0;
   if (!force && (!FLOW_ON || sunday || p.hh < FLOW_FROM || p.hh >= FLOW_TO)) return { skipped: 'off_hours' };
+  if (await flowOffDay(getSetting, today)) return { skipped: 'day_off' };
   flowRunning = true;
   try {
     let st = (await getSetting('mgr_flow')) || {};
