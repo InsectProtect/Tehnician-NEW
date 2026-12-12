@@ -501,6 +501,8 @@ export interface SalesCalc {
   /** v171: достигнутые ступени плана (входят в bonus) */
   milestones?: { pct: number; amount: number }[];
   milestones_total?: number;
+  /** v172: все включённые ступени со статусом: paid — заработан, wait — срок не прошёл, missed — не успели к сроку */
+  milestones_all?: { pct: number; amount: number; by: number; state: 'paid' | 'wait' | 'missed' }[];
   month: string; plan: number; revenue: number; pct: number; kkpi: number; k: number; below_cutoff: boolean; critical: boolean;
   premium: number; bonus: number; supers: SalesSuper[]; supers_total: number; fine: number; penalties: SalesPenaltyHit[]; strikes: SalesStrikes; salary: number; total: number; kpis: SalesKpi[];
   structure: { id: string; label: string; share: number; plan: number }[];
@@ -511,7 +513,7 @@ export interface SalesWhatIf { pct: number; revenue: number; need: number; premi
 export interface SalesTip { kpi: string; title: string; text: string }
 export interface SalesGap { task_id: string; task_no: number; fields: string[]; first_at: string; pings: number; company: string; address: string; phone: string; planned_at: string | null; has_time: boolean; price: number | null; procedure: string; point_cat: string }
 /** v171: бонус за ступень плана (50%, 80%) */
-export interface SalesMilestone { pct: number; on: boolean; amount: number }
+export interface SalesMilestone { pct: number; on: boolean; amount: number; by?: number }
 export interface SalesCfgShort { preset: string; base_plan: number; rate: number; salary: number; cutoff: number; ladder: [number, number][]; scheme?: 'percent' | 'fixed'; bonus: { on: boolean; amount: number; mode: 'fixed' | 'pct'; min?: number }; over?: { on: boolean; amount: number; to: number }; milestones?: SalesMilestone[]; crit: { below: number; cut: number }; gap_fine: number; supers: { id: string; label: string; amount: number; param: number | null; hint: string }[]; penalties: { id: string; label: string; amount: number; param: number | null; hint: string }[] }
 export interface SalesFull {
   month: string; month_label: string; calc: SalesCalc; what_if: SalesWhatIf[]; tips: SalesTip[]; gaps: SalesGap[]; strikes_list: SalesStrikeEntry[];

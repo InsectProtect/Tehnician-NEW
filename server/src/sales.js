@@ -60,7 +60,8 @@ const DEFAULT_CFG = {
   // v105: бонус за перевыполнение — растёт от 100% до `to` % плана (110% из 130% → треть суммы), выше `to` — вся сумма
   over: { on: false, amount: 3000, to: 130 },
   // v171: бонусы за ступени плана — при 50% и при 80% (суммы задаёт владелец); суммируются: при 80% — обе
-  milestones: [{ pct: 50, on: false, amount: 0 }, { pct: 80, on: false, amount: 0 }],
+  // v172: by — до какого числа месяца нужно дойти до ступени (0 — до конца месяца)
+  milestones: [{ pct: 50, on: false, amount: 0, by: 14 }, { pct: 80, on: false, amount: 0, by: 24 }],
   crit: { below: 60, cut: 40 },
   structure: [{ id: 'b2c', label: 'B2C разовые выезды', share: 23 }, { id: 'b2b_new', label: 'B2B новые договоры', share: 20 }, { id: 'b2b_port', label: 'B2B портфель абонентов', share: 57 }],
   supers: Object.fromEntries(Object.entries(SUPERS).map(([id, s]) => [id, { on: true, amount: s.amount, param: s.param }])),
@@ -90,10 +91,25 @@ export function overBonus(cfg, pct) {
   if (!O.on || !(O.amount > 0) || pct <= 100) return 0;
   return Math.round(O.amount * Math.min(1, (pct - 100) / Math.max(1, (O.to || 130) - 100)));
 }
-/** v171: бонусы за ступени плана (50%, 80%…) — каждая достигнутая ступень платится, суммы складываются. */
-export function milestoneBonus(cfg, pct) {
-  const hit = (cfg.milestones || []).filter((m) => m.on && m.amount > 0 && pct >= m.pct);
-  return { total: hit.reduce((s, m) => s + m.amount, 0), hit: hit.map((m) => ({ pct: m.pct, amount: m.amount })) };
+/**
+ * v171/v172: бонусы за ступени плана (50%, 80%…) — каждая ступень платится отдельно, суммы складываются.
+ * У ступени может быть срок `by` (число месяца): платится, только если выручка на конец этого дня ≥ ступени.
+ * opts.revBy(day) — выручка на конец дня day; без opts (что-если, ориентир) сроки не учитываются.
+ */
+export function milestoneBonus(cfg, pct, opts = null) {
+  const list = (cfg.milestones || []).filter((m) => m.on && m.amount > 0).map((m) => {
+    const by = m.by > 0 ? m.by : 0;
+    let got = pct >= m.pct;
+    let state = got ? 'paid' : 'wait';
+    if (opts && by) {
+      const pctBy = opts.plan ? (opts.revBy(by) / opts.plan) * 100 : 0;
+      got = pctBy >= m.pct;
+      state = got ? 'paid' : opts.today > by ? 'missed' : 'wait';
+    }
+    return { pct: m.pct, amount: m.amount, by, state };
+  });
+  const hit = list.filter((m) => m.state === 'paid');
+  return { total: hit.reduce((s, m) => s + m.amount, 0), hit, list };
 }
 export function kpiBonus(cfg, pct, revenue = null, plan = null) {
   const B = cfg.bonus || {};
@@ -193,7 +209,7 @@ export function initSales(ctx) {
     out.over = { on: Boolean(c.over?.on), amount: clamp(Math.round(num(c.over?.amount, d.over.amount)), 0, 1000000), to: clamp(Math.round(num(c.over?.to, d.over.to)), 101, 1000) };
     out.bonus = { on: c.bonus?.on !== undefined ? Boolean(c.bonus.on) : d.bonus.on, amount: clamp(Math.round(num(c.bonus?.amount, d.bonus.amount)), 0, 1000000), mode: c.bonus?.mode === 'pct' ? 'pct' : 'fixed', min: clamp(Math.round(num(c.bonus?.min, 0)), 0, 100000000) };
     out.scheme = c.scheme === 'fixed' ? 'fixed' : 'percent';
-    out.milestones = (Array.isArray(c.milestones) ? c.milestones : d.milestones).map((m) => ({ pct: clamp(Math.round(num(m.pct)), 1, 99), on: Boolean(m.on), amount: clamp(Math.round(num(m.amount)), 0, 1000000) })).sort((a, b) => a.pct - b.pct).slice(0, 5);
+    out.milestones = (Array.isArray(c.milestones) ? c.milestones : d.milestones).map((m, i) => ({ pct: clamp(Math.round(num(m.pct)), 1, 99), on: Boolean(m.on), amount: clamp(Math.round(num(m.amount)), 0, 1000000), by: clamp(Math.round(num(m.by, d.milestones[i]?.by ?? 0)), 0, 31) })).sort((a, b) => a.pct - b.pct).slice(0, 5);
     out.crit = { below: num(c.crit?.below, d.crit.below), cut: clamp(num(c.crit?.cut, d.crit.cut), 0, 100) };
     out.structure = (Array.isArray(c.structure) ? c.structure : d.structure).map((s) => ({ id: String(s.id || '').slice(0, 30), label: String(s.label || '').slice(0, 60), share: clamp(num(s.share), 0, 100) })).slice(0, 8);
     out.supers = Object.fromEntries(Object.entries(SUPERS).map(([id, s]) => {
@@ -232,7 +248,7 @@ export function initSales(ctx) {
   async function autoFacts(tg, ym, gcfg) {
     tg = String(tg);
     const { from, to } = monthRange(ym);
-    const done = await db.query(`SELECT t.id, t.company_name, COALESCE(v.price, t.price) AS price FROM tasks t JOIN visits v ON v.id = t.visit_id
+    const done = await db.query(`SELECT t.id, t.company_name, COALESCE(v.price, t.price) AS price, v.finished_at FROM tasks t JOIN visits v ON v.id = t.visit_id
       WHERE t.author_id = $1 AND v.status = 'done' AND v.finished_at >= $2 AND v.finished_at < $3`, [tg, from, to]);
     const revenue = done.reduce((s, x) => s + (Number(x.price) || 0), 0);
     const b2c = done.filter((x) => !String(x.company_name || '').trim()).reduce((s, x) => s + (Number(x.price) || 0), 0);
@@ -253,7 +269,11 @@ export function initSales(ctx) {
       penaltyCounts[id] = Number(row?.n) || 0;
     }
     const [strikeRow] = await db.query('SELECT COUNT(*) AS n FROM mgr_strikes WHERE tg_id = $1 AND month = $2', [tg, ym]);
+    // v172: выручка по дням месяца (для сроков ступеней плана): rev_day[d] — за день d
+    const revDay = Array(32).fill(0);
+    for (const x of done) revDay[lp(new Date(x.finished_at)).d] += Number(x.price) || 0;
     return {
+      rev_day: revDay,
       revenue, revenue_b2c: b2c, revenue_b2b: revenue - b2c, done: done.length,
       avg_check: done.length ? revenue / done.length : null,
       calls: calls.length, reached, deals: deals.length,
@@ -313,7 +333,17 @@ export function initSales(ctx) {
     if (gr && cfg.scheme !== 'fixed' && pct >= 100 && premium < gr.amount) { topup = gr.amount - premium; premium = gr.amount; }
     const guarantee = gr ? { ...gr, topup: Math.round(topup), applied: pct >= 100 } : null;
     const over = overBonus(cfg, pct);
-    const ms = milestoneBonus(cfg, pct);
+    // v172: срок ступени — выручка на конец дня `by`; ручная выручка (без дат) учитывается только пока срок не прошёл
+    const nowL = lp();
+    const today = nowL.month === ym ? nowL.d : nowL.month > ym ? 99 : 0;
+    // ручная выручка (итог месяца без дат): распределяем по дням как закрытые выезды; нет выездов — срок не проверить, берём итог
+    const revBy = (day) => {
+      const autoBy = (auto.rev_day || []).slice(0, day + 1).reduce((x, y) => x + y, 0);
+      if (!has('revenue')) return autoBy + num(m.revenue_extra);
+      if (today <= day) return revenue;
+      return auto.revenue > 0 ? (autoBy / auto.revenue) * revenue : revenue;
+    };
+    const ms = milestoneBonus(cfg, pct, { plan, revBy, today });
     const bonus = kpiBonus(cfg, pct, revenue, plan) + over + ms.total;
     // супербонусы
     const S = cfg.supers; const sup = [];
@@ -353,19 +383,20 @@ export function initSales(ctx) {
     const target = { salary: cfg.salary, premium: Math.round(tPremium), bonus: tBonus, k: k100, total: Math.round(cfg.salary + tPremium + tBonus) };
     return {
       month: ym, plan, revenue: Math.round(revenue), pct: r2(pct), kkpi: r2(kkpi), k: kLadder, below_cutoff: pct < cfg.cutoff, critical,
-      target, guarantee, over, milestones: ms.hit, milestones_total: ms.total, kkpi_exact: kkpi, premium: Math.round(premium), bonus, supers: sup, supers_total: supers, fine: Math.round(fine), penalties, strikes, salary: cfg.salary, total: Math.round(total), kpis, structure,
+      target, guarantee, over, milestones: ms.hit, milestones_total: ms.total, milestones_all: ms.list, kkpi_exact: kkpi, premium: Math.round(premium), bonus, supers: sup, supers_total: supers, fine: Math.round(fine), penalties, strikes, salary: cfg.salary, total: Math.round(total), kpis, structure,
       auto: { revenue: Math.round(auto.revenue), revenue_b2c: Math.round(auto.revenue_b2c), revenue_b2b: Math.round(auto.revenue_b2b), done: auto.done, calls: auto.calls, reached: auto.reached, deals: auto.deals, subs: auto.subs, b2b_new: auto.b2b_new, tasks: auto.tasks, tasks_bad: auto.tasks_bad, pings: auto.pings },
     };
   }
 
   /** «Что если»: сколько получит при 100 / 110 / 120 / 130 % плана с текущим K_KPI. */
   function whatIf(cfg, c) {
-    const steps = [...new Set([...(cfg.milestones || []).filter((m) => m.on && m.amount > 0 && m.pct > c.pct).map((m) => m.pct), 100, ...cfg.ladder.map(([p]) => p).filter((p) => p >= 100), ...(cfg.over?.on ? [cfg.over.to] : [])])].sort((a, b) => a - b).slice(0, 5);
+    const live = (c.milestones_all || []).filter((m) => m.state !== 'missed');
+    const steps = [...new Set([...live.filter((m) => m.state === 'wait').map((m) => m.pct), 100, ...cfg.ladder.map(([p]) => p).filter((p) => p >= 100), ...(cfg.over?.on ? [cfg.over.to] : [])])].sort((a, b) => a - b).slice(0, 5);
     return steps.map((p) => {
       const revenue = (c.plan * p) / 100;
       const k = cfg.ladder.reduce((acc, [lp2, kk]) => (p >= lp2 ? kk : acc), 0);
       const premium = cfg.scheme === 'fixed' ? 0 : Math.max(p < cfg.cutoff ? 0 : revenue * (cfg.rate / 100) * (c.kkpi_exact ?? c.kkpi) * k, p >= 100 ? c.guarantee?.amount || 0 : 0);
-      const bonus = kpiBonus(cfg, p, revenue, c.plan) + overBonus(cfg, p) + milestoneBonus(cfg, p).total;
+      const bonus = kpiBonus(cfg, p, revenue, c.plan) + overBonus(cfg, p) + live.filter((m) => m.state === 'paid' || p >= m.pct).reduce((x, m) => x + m.amount, 0);
       const kpiPay = premium + bonus + c.supers_total;
       const strikeCut = Math.round((kpiPay * (c.strikes?.pct || 0)) / 100);
       return { pct: p, revenue: Math.round(revenue), need: Math.max(0, Math.round(revenue - c.revenue)), premium: Math.round(premium), bonus, total: Math.max(0, Math.round(cfg.salary + kpiPay - c.fine - strikeCut)), reached: c.pct >= p };
