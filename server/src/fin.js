@@ -5,7 +5,7 @@
 // Используется для KPI менеджера (FIN_FACT_TG, по умолч. Ирина) и в сводке ИИ-директора.
 import { sheetRows } from './dispatch.js';
 
-const CACHE_MS = 15 * 60e3;
+const CACHE_MS = 15 * 60e3; // v174: только даты ≤ сегодня
 const cache = new Map(); // ym → {at, data}
 
 const num = (s) => { const v = parseFloat(String(s ?? '').replace(/\s/g, '').replace(',', '.')); return Number.isFinite(v) ? v : 0; };
@@ -25,9 +25,13 @@ export async function sheetCash(ym) {
   if (ic < 0) throw new Error('в таблице не найден столбец «PRET C»');
   const suffix = `.${String(m).padStart(2, '0')}.${y}`;
   let cash = 0; let n = 0; let last = '';
+  // будущие строки (запланированные выезды с уже вписанной ценой) — не деньги: берём только даты ≤ сегодня (Кишинёв)
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Chisinau' }).format(new Date()); // ГГГГ-ММ-ДД
   for (const r of rows.slice(1)) {
     const d = String(r[0] || '').trim();
     if (!d.endsWith(suffix)) continue;
+    const iso = `${d.slice(6, 10)}-${d.slice(3, 5)}-${d.slice(0, 2)}`;
+    if (iso > today) continue;
     const v = num(r[ic]);
     if (v > 0) { cash += v; n += 1; last = d; }
   }
