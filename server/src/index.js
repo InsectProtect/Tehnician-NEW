@@ -42,6 +42,7 @@ import { handleMgrCommand, initMgrWatch, watchTest, watchTestCleanup, amoPing, r
 import { initAssistant, assistantAllowed } from './assistant.js';
 import { initDispatch } from './dispatch.js';
 import { initDirector } from './director.js';
+import { initFin } from './fin.js';
 import { initWatch } from './watch.js';
 import { botEnabled, sendMessage, sendPhotos, discoverChats, escHtml, setWebhook, webhookSecret, chatTitle } from './tgbot.js';
 import { visitReportHtml } from './pages.js';
@@ -5118,14 +5119,15 @@ async function awardXp(tgId, kind, xp, ref, note = '') {
 async function xpTotal(tgId) { return Number((await db.query('SELECT COALESCE(SUM(xp), 0) AS s FROM xp_events WHERE tg_id = $1', [String(tgId)]))[0].s) || 0; }
 
 // KPI менеджеров, «Звонилка», коуч, напоминания о незаполненных заявках — server/src/sales.js
-const sales = initSales({ db, route, must, str, uid, now, getSetting, setSetting, audit, awardXp, xpTotal, levelOf, publicBase, TZN, notifyTech, taskSummary, pointsConfig });
+const fin = initFin({ route, must, getSetting, setSetting, audit }); // v173: факт денег (касса «PRET C» + банк)
+const sales = initSales({ db, route, must, str, uid, now, getSetting, setSetting, audit, awardXp, xpTotal, levelOf, publicBase, TZN, notifyTech, taskSummary, pointsConfig, fin });
 // ежедневный обход amoCRM: задачи «Связаться» + сообщение менеджеру от бота (mgrbot.js, v123)
 const mgrWatch = initMgrWatch({ db, getSetting, setSetting });
 const dispatch = initDispatch({ db, getSetting, audit, isAllowed: assistantAllowed, makeTasks: (plan, who, techs) => tasksFromPlan(plan, who, techs) });
 // v156: наблюдатель 24/7 — amoCRM, таблица «Ip 2026», АТС (вебхук)
 const watch = initWatch({ db, route, must, getSetting, setSetting, audit, publicBase });
 // v154: ИИ-директор — сводки владельцу утром/вечером, советы с кнопкой, обучение на правилах и решениях
-const director = initDirector({ db, route, must, getSetting, setSetting, audit, sales, watch,
+const director = initDirector({ db, route, must, getSetting, setSetting, audit, sales, watch, fin,
   zonedIso: (y, m, d, h, mi) => zonedIso(y, m, d, h, mi, TZN),
   createJob: async (author, tg, f) => {
     const [u] = await db.query("SELECT tg_id, name, role FROM users WHERE tg_id = $1 AND status = 'active'", [String(tg)]);

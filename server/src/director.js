@@ -29,7 +29,7 @@ function lp(d = new Date()) {
 const lei = (v) => `${Math.round(Number(v) || 0).toLocaleString('ru-RU').replace(/\s/g, ' ')} лей`;
 const hm = (iso) => new Intl.DateTimeFormat('ru-RU', { timeZone: TZ, hour: '2-digit', minute: '2-digit' }).format(new Date(iso));
 
-export function initDirector({ db, route, must, getSetting, setSetting, audit, sales, watch, createJob, zonedIso }) {
+export function initDirector({ db, route, must, getSetting, setSetting, audit, sales, watch, fin, createJob, zonedIso }) {
   const nowIso = () => new Date().toISOString();
   const cfg = async () => ({ plan: 230000, ...((await getSetting('dir_cfg', null)) || {}) });
 
@@ -66,7 +66,16 @@ export function initDirector({ db, route, must, getSetting, setSetting, audit, s
     const mFrom = zonedIso(y, m, 1, 0, 0);
     const dFrom = zonedIso(t.y, t.m, t.d, 0, 0);
     const parts = [];
-    parts.push(await section('== ВЫРУЧКА ПО ВЫПОЛНЕННЫМ ВЫЕЗДАМ (приложение) ==', async () => {
+    // v173: главный факт — реальные деньги (наличные «PRET C» из «Ip 2026» + поступления по банковской выписке; «PRET F» не считаем)
+    if (fin) parts.push(await section('== ФАКТ ДЕНЕГ ЗА МЕСЯЦ (главный показатель плана) ==', async () => {
+      const f = await fin.companyFact(t.month);
+      if (!f.ok) return `не получилось посчитать: ${f.error}`;
+      const days = new Date(Date.UTC(y, m, 0)).getUTCDate();
+      const pace = (f.total / Math.max(1, t.d)) * days;
+      return [`План месяца: ${lei(c.plan)}. Факт денег с 1-го: ${lei(f.total)} = ${Math.round((f.total / c.plan) * 100)}% (наличные по таблице ${lei(f.cash)}, ${f.cash_rows} выездов; банк ${lei(f.bank)}${f.bank_to ? ` по выписке до ${f.bank_to}` : f.bank_set ? '' : ' — выписки за месяц ещё нет'}${f.bank_out ? `; расходы по банку ${lei(f.bank_out)}` : ''}).`,
+        `Если так и дальше — к концу месяца ≈ ${lei(pace)} (${Math.round((pace / c.plan) * 100)}% плана). Нужно в день: ${lei(Math.max(0, c.plan - f.total) / Math.max(1, days - t.d + 1))}.`].join('\n');
+    }));
+    parts.push(await section('== ВЫРУЧКА ПО ВЫПОЛНЕННЫМ ВЫЕЗДАМ (приложение, справочно) ==', async () => {
       const [r] = await db.query(`SELECT COUNT(*) AS n, COALESCE(SUM(COALESCE(v.price, t.price)), 0) AS s FROM visits v LEFT JOIN tasks t ON t.id = v.task_id
         WHERE v.status = 'done' AND v.finished_at >= $1`, [mFrom]);
       const [d] = await db.query(`SELECT COUNT(*) AS n, COALESCE(SUM(COALESCE(v.price, t.price)), 0) AS s FROM visits v LEFT JOIN tasks t ON t.id = v.task_id

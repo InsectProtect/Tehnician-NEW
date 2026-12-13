@@ -61,7 +61,7 @@ function parseCsv(text) {
   if (cell || row.length) { row.push(cell); rows.push(row); }
   return rows;
 }
-async function sheetRows(month) {
+export async function sheetRows(month) {
   const name = RO_MONTHS[month - 1];
   for (const n of [name, `${name} `]) {
     const r = await fetch(`https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(n)}`, { signal: AbortSignal.timeout(15000) });

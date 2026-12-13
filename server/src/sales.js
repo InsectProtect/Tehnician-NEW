@@ -7,6 +7,7 @@
 import { sendMessage, deleteMessage, escHtml, botEnabled } from './tgbot.js';
 import { zonedIso } from './tasks.js';
 import { ATTEND_PENALTIES, attendDayIso } from './attend.js';
+import { finFactTgs } from './fin.js';
 
 const MONTHS = ['Янв', 'Фев', 'Мар', 'Апр', 'Май', 'Июн', 'Июл', 'Авг', 'Сен', 'Окт', 'Ноя', 'Дек'];
 const MONTHS_FULL = ['январь', 'февраль', 'март', 'апрель', 'май', 'июнь', 'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь'];
@@ -151,6 +152,7 @@ const lei = (v) => `${Math.round(v).toLocaleString('ru-RU').replace(/ /g, ' ')}
 
 export function initSales(ctx) {
   const { db, route, must, str, uid, now, getSetting, setSetting, audit, awardXp, xpTotal, levelOf, publicBase, TZN, notifyTech, taskSummary, pointsConfig } = ctx;
+  const fin = ctx.fin || null; // v173: факт денег компании (касса «PRET C» + банк)
 
   // ---------- время ----------
   function lp(d = new Date()) {
@@ -250,8 +252,16 @@ export function initSales(ctx) {
     const { from, to } = monthRange(ym);
     const done = await db.query(`SELECT t.id, t.company_name, COALESCE(v.price, t.price) AS price, v.finished_at FROM tasks t JOIN visits v ON v.id = t.visit_id
       WHERE t.author_id = $1 AND v.status = 'done' AND v.finished_at >= $2 AND v.finished_at < $3`, [tg, from, to]);
-    const revenue = done.reduce((s, x) => s + (Number(x.price) || 0), 0);
-    const b2c = done.filter((x) => !String(x.company_name || '').trim()).reduce((s, x) => s + (Number(x.price) || 0), 0);
+    let revenue = done.reduce((s, x) => s + (Number(x.price) || 0), 0);
+    let b2c = done.filter((x) => !String(x.company_name || '').trim()).reduce((s, x) => s + (Number(x.price) || 0), 0);
+    // v173: для FIN_FACT_TG (по умолч. Ирина) выручка = фактические деньги компании: наличные «PRET C» + поступления по выписке
+    let money = null;
+    if (fin && finFactTgs().includes(tg)) {
+      try {
+        const f = await fin.companyFact(ym);
+        if (f.ok) { money = f; revenue = f.total; b2c = f.cash; }
+      } catch (e) { console.error('fin fact', e.message); }
+    }
     const calls = await db.query('SELECT outcome, amount, sub, b2b, day FROM mgr_calls WHERE tg_id = $1 AND created_at >= $2 AND created_at < $3', [tg, from, to]);
     const reached = calls.filter((c) => c.outcome !== 'no_answer').length;
     const deals = calls.filter((c) => c.outcome === 'deal');
@@ -272,9 +282,15 @@ export function initSales(ctx) {
     // v172: выручка по дням месяца (для сроков ступеней плана): rev_day[d] — за день d
     const revDay = Array(32).fill(0);
     for (const x of done) revDay[lp(new Date(x.finished_at)).d] += Number(x.price) || 0;
+    // v173: если выручка = факт денег — распределяем её по дням пропорционально выездам (сумма rev_day = revenue)
+    if (money) {
+      const vs = revDay.reduce((a, b) => a + b, 0);
+      if (vs > 0) for (let d = 0; d < revDay.length; d += 1) revDay[d] = revDay[d] * (revenue / vs);
+      else revDay[lp(new Date()).d] = revenue;
+    }
     return {
       rev_day: revDay,
-      revenue, revenue_b2c: b2c, revenue_b2b: revenue - b2c, done: done.length,
+      revenue, revenue_b2c: b2c, revenue_b2b: revenue - b2c, done: done.length, money,
       avg_check: done.length ? revenue / done.length : null,
       calls: calls.length, reached, deals: deals.length,
       conversion: reached ? (deals.length / reached) * 100 : null,
@@ -384,7 +400,7 @@ export function initSales(ctx) {
     return {
       month: ym, plan, revenue: Math.round(revenue), pct: r2(pct), kkpi: r2(kkpi), k: kLadder, below_cutoff: pct < cfg.cutoff, critical,
       target, guarantee, over, milestones: ms.hit, milestones_total: ms.total, milestones_all: ms.list, kkpi_exact: kkpi, premium: Math.round(premium), bonus, supers: sup, supers_total: supers, fine: Math.round(fine), penalties, strikes, salary: cfg.salary, total: Math.round(total), kpis, structure,
-      auto: { revenue: Math.round(auto.revenue), revenue_b2c: Math.round(auto.revenue_b2c), revenue_b2b: Math.round(auto.revenue_b2b), done: auto.done, calls: auto.calls, reached: auto.reached, deals: auto.deals, subs: auto.subs, b2b_new: auto.b2b_new, tasks: auto.tasks, tasks_bad: auto.tasks_bad, pings: auto.pings },
+      auto: { revenue: Math.round(auto.revenue), revenue_b2c: Math.round(auto.revenue_b2c), revenue_b2b: Math.round(auto.revenue_b2b), done: auto.done, calls: auto.calls, reached: auto.reached, deals: auto.deals, subs: auto.subs, b2b_new: auto.b2b_new, tasks: auto.tasks, tasks_bad: auto.tasks_bad, pings: auto.pings, money: auto.money || null },
     };
   }
 
@@ -681,6 +697,7 @@ export function initSales(ctx) {
       const html = [
         `☀️ <b>${escHtml(first)}, план на день</b>`,
         `План ${MONTHS_FULL[lt.m - 1]}: ${lei(c.plan)} · факт ${lei(c.revenue)} (<b>${Math.round(c.pct)}%</b>) · K_KPI ${c.kkpi.toFixed(2).replace('.', ',')}`,
+        ...(c.auto?.money ? [`💵 Факт — реальные деньги: наличные ${lei(c.auto.money.cash)} + банк ${lei(c.auto.money.bank)}${c.auto.money.bank_to ? ` (выписка по ${c.auto.money.bank_to})` : c.auto.money.bank_set ? '' : ' (выписки за месяц ещё нет)'}`] : []),
         `💰 Сейчас к выплате: <b>${lei(c.total)}</b> (премия ${lei(c.premium)}${c.bonus ? ` + бонус ${lei(c.bonus)}` : ''}${c.supers_total ? ` + супербонусы ${lei(c.supers_total)}` : ''})`,
         '',
         ...tips.map((t) => `• <b>${escHtml(t.title)}</b>\n${escHtml(t.text)}`),
