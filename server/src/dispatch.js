@@ -85,15 +85,21 @@ function cleanAddress(text, techs) {
 }
 
 /** Строки дня: [{row, time, text, address, phone, pests, tech(key|null)}] */
+// v175: цена выезда — столбец «PRET C» (наличные), иначе «PRET F»
+const priceNum = (s) => { const v = parseFloat(String(s ?? '').replace(/[^\d,.-]/g, '').replace(',', '.')); return Number.isFinite(v) && v > 0 ? Math.round(v) : null; };
 async function dayRows(day, techs) {
   const rows = await sheetRows(day.m);
+  const head = (rows[0] || []).map((x) => String(x || '').trim().toUpperCase().replace(/\s+/g, ' '));
+  const iC = head.indexOf('PRET C'); const iF = head.indexOf('PRET F');
   const out = [];
   rows.forEach((r, i) => {
     if (String(r[0] || '').trim() !== day.key) return;
     const text = String(r[2] || '').trim();
     if (!text) return;
     const tech = techs.find((t) => t.re.test(text));
-    out.push({ row: i + 1, time: timeOf(r[1]), timeRaw: String(r[1] || ''), text, address: cleanAddress(text, techs), phone: String(r[3] || '').trim(), pests: String(r[4] || '').trim(), tech: tech?.key || null });
+    const pc = iC >= 0 ? priceNum(r[iC]) : null; const pf = iF >= 0 ? priceNum(r[iF]) : null;
+    out.push({ row: i + 1, time: timeOf(r[1]), timeRaw: String(r[1] || ''), text, address: cleanAddress(text, techs), phone: String(r[3] || '').trim(), pests: String(r[4] || '').trim(), tech: tech?.key || null,
+      price: pc ?? pf, price_src: pc ? 'PRET C' : pf ? 'PRET F' : '' });
   });
   return out;
 }
@@ -266,7 +272,7 @@ export function solve(rows, techs, { dur, start, night }) {
 export async function sheetDayRows(arg) {
   const day = parseDay(arg);
   const rows = await dayRows(day, DEFAULT_TECHS);
-  return { day: day.key, rows: rows.map((r) => ({ time: r.time != null ? `${pad(Math.floor(r.time / 60))}:${pad(r.time % 60)}` : (r.timeRaw || 'без времени'), text: r.text, phone: r.phone, pests: r.pests, tech: r.tech ? DEFAULT_TECHS.find((t) => t.key === r.tech).name : '' })) };
+  return { day: day.key, rows: rows.map((r) => ({ time: r.time != null ? `${pad(Math.floor(r.time / 60))}:${pad(r.time % 60)}` : (r.timeRaw || 'без времени'), text: r.text, phone: r.phone, pests: r.pests, price: r.price, price_src: r.price_src, tech: r.tech ? DEFAULT_TECHS.find((t) => t.key === r.tech).name : '' })) };
 }
 
 export function initDispatch({ db, getSetting, audit, isAllowed, makeTasks }) {
@@ -324,8 +330,8 @@ export function initDispatch({ db, getSetting, audit, isAllowed, makeTasks }) {
     const night = await nightWorkers(day);
     const s = solve(rows, techs, { dur, start, night });
     const plan = { day: day.key, items: [] };
-    s.free.forEach((r, i) => { if (s.assign[i] && s.assign[i] !== '__none') plan.items.push({ row: r.row, time: r.time, text: r.text, address: r.address, phone: r.phone, pests: r.pests, tech: s.assign[i], fixed: false, geo: r.geo }); });
-    s.fixed.forEach((r) => plan.items.push({ row: r.row, time: r.time, text: r.text, address: r.address, phone: r.phone, pests: r.pests, tech: r.tech, fixed: true, geo: r.geo }));
+    s.free.forEach((r, i) => { if (s.assign[i] && s.assign[i] !== '__none') plan.items.push({ row: r.row, time: r.time, text: r.text, address: r.address, phone: r.phone, pests: r.pests, price: r.price, price_src: r.price_src, tech: s.assign[i], fixed: false, geo: r.geo }); });
+    s.fixed.forEach((r) => plan.items.push({ row: r.row, time: r.time, text: r.text, address: r.address, phone: r.phone, pests: r.pests, price: r.price, price_src: r.price_src, tech: r.tech, fixed: true, geo: r.geo }));
     plan.items.sort((a, b) => a.time - b.time);
     const L = [`🗺 План выездов на ${day.key} (время не меняю)`];
     if (night.size) L.push(`🌙 Ночью работал: ${[...night].map((k) => techs.find((t) => t.key === k).name).join(', ')} — ставлю попозже (после ${NIGHT_REST}:00), если можно.`);
@@ -333,10 +339,12 @@ export function initDispatch({ db, getSetting, audit, isAllowed, makeTasks }) {
       const its = plan.items.filter((x) => x.tech === t.key);
       const km = s.per[t.key]?.km;
       L.push('', `👷 ${t.name} — ${its.length} выезд(а)${km ? `, ~${Math.round(km)} км` : ''}`);
-      for (const it of its) L.push(`${hhmm(it.time)} — ${it.address || it.text}${it.fixed ? ' (уже был за ним в таблице)' : ''}${it.geo ? '' : ' ⚠️ адрес не нашёлся на карте'}`);
+      for (const it of its) L.push(`${hhmm(it.time)} — ${it.address || it.text} · ${it.price ? `${it.price} лей` : '⚠️ без цены'}${it.fixed ? ' (уже был за ним в таблице)' : ''}${it.geo ? '' : ' ⚠️ адрес не нашёлся на карте'}`);
     }
     if (s.unplaced.length) L.push('', '⛔ Нет свободного (в это время оба заняты) — время не меняю, решите сами:', ...s.unplaced.map((r) => `${hhmm(r.time)} — ${r.address || r.text}`));
     if (s.noTime.length) L.push('', '❓ Без времени в таблице — не распределял:', ...s.noTime.map((r) => `• ${r.address || r.text}`));
+    const noPrice = plan.items.filter((x) => !x.price);
+    if (noPrice.length) L.push('', `💰 Без цены в столбце «PRET C»: ${noPrice.length}. При «Применить» поищу цену сам (прошлые заявки клиента, сделка amoCRM) и напишу, что нашёл; не найду — заявка уйдёт без цены, впишите её в таблицу.`);
     if (notFound.length) L.push('', `⚠️ Не нашёл на карте ${notFound.length} адрес(а) — для них расстояние не учтено.`);
     L.push('', 'Нажми «✅ Применить» — каждому придёт его маршрут в бот, а тебе — кого вписать в таблицу.');
     const id = crypto.randomUUID().slice(0, 12);
@@ -377,7 +385,9 @@ export function initDispatch({ db, getSetting, audit, isAllowed, makeTasks }) {
     }
     const fill = (plan.items || []).filter((x) => !x.fixed).map((x) => `${hhmm(x.time)} ${x.address || x.text} → ${techs.find((t) => t.key === x.tech).sheet}`);
     await Promise.resolve(audit?.({ id: String(who.id), name: who.name }, 'Распределение выездов', plan.day, fill.join('; ').slice(0, 900))).catch(() => {});
-    const mk = made ? (made.error ? `\n⚠️ Заявки не созданы: ${made.error}` : `\n📋 Заявки в группу и ребятам в бот: создано ${made.created}${made.skipped ? `, уже были ${made.skipped}` : ''}${made.failed?.length ? `, не получилось: ${made.failed.join('; ')}` : ''}.`) : '';
+    const mk = made ? (made.error ? `\n⚠️ Заявки не созданы: ${made.error}` : `\n📋 Заявки в группу и ребятам в бот: создано ${made.created}${made.skipped ? `, уже были ${made.skipped}` : ''}${made.failed?.length ? `, не получилось: ${made.failed.join('; ')}` : ''}.`
+      + (made.guessed?.length ? `\n💰 Цены не было в таблице — нашёл сам, проверьте:\n${made.guessed.join('\n')}` : '')
+      + (made.noPrice?.length ? `\n⚠️ Цену не нашёл — заявки ушли БЕЗ ЦЕНЫ, впишите в «PRET C» и в заявку (✏️ Исправить):\n${made.noPrice.join('\n')}` : '')) : '';
     return { text: `✅ Маршруты отправлены: ${sent.join(', ') || 'никому (не удалось)'}.${mk}${fill.length ? `\nВпиши в таблицу «Ip 2026» (${plan.day}):\n${fill.join('\n')}` : ''}` };
   }
 

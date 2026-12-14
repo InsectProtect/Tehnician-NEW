@@ -293,7 +293,7 @@ export function initAssistant({ db, audit, dispatch, director, visit, getSetting
     const sheetPh = new Set(sheet.rows.map((x) => last8(x.phone)).filter((x) => x.length === 8));
     const L = [`СВЕРКА НА ${r.label}`, '',
       `1) Таблица «Ip 2026»: ${sheet.error ? `не открылась (${sheet.error})` : `${sheet.rows.length} выезд(ов)`}`,
-      ...sheet.rows.map((x) => `• ${x.time} — ${x.text}${x.phone ? ` — ${x.phone}` : ''}${x.pests ? ` — ${x.pests}` : ''}${x.tech ? ` — ${x.tech}` : ' — техник не указан'}`),
+      ...sheet.rows.map((x) => `• ${x.time} — ${x.text}${x.phone ? ` — ${x.phone}` : ''}${x.pests ? ` — ${x.pests}` : ''}${x.price ? ` — ${x.price} лей` : ' — ⚠️ без цены'}${x.tech ? ` — ${x.tech}` : ' — техник не указан'}`),
       '', `2) Заявки техникам в приложении: ${app.length}`,
       ...app.map((t) => `• №${t.task_no} ${Number(t.has_time) ? time(t.planned_at) : 'без времени'} — ${t.tech || '—'} — ${t.company_name || t.address || ''}${t.phone ? ` — ${t.phone}` : ''} — ${t.status}`)];
     const notInApp = sheet.rows.filter((x) => last8(x.phone).length === 8 && !appPh.has(last8(x.phone)));
@@ -335,7 +335,7 @@ export function initAssistant({ db, audit, dispatch, director, visit, getSetting
         if (!hit.length) return `В таблице «Ip 2026» на ${d.day} не нашёл «${input?.match}». Строки дня: ${d.rows.map((r) => `${r.time} ${r.text.slice(0, 50)}`).join('; ').slice(0, 1500)}`;
         if (hit.length > 1) return `Подходит несколько строк на ${d.day}: ${hit.map((r) => `${r.time} ${r.text.slice(0, 60)} (${r.phone})`).join('; ')}. Спроси, какую именно (по времени или адресу).`;
         const r = hit[0];
-        return await visitFor({ to: input?.to, text: `${d.day.slice(0, 5)} ${/^\d{1,2}:\d{2}$/.test(r.time) ? r.time : ''}\n${r.text}\n${r.pests || ''}\n${r.phone || ''}`, fromSheet: true }, ctx);
+        return await visitFor({ to: input?.to, text: `${d.day.slice(0, 5)} ${/^\d{1,2}:\d{2}$/.test(r.time) ? r.time : ''}\n${r.text}\n${r.pests || ''}\n${r.phone || ''}${r.price ? `\n${r.price} лей` : ''}`, fromSheet: true }, ctx);
       }
 
       if (name === 'app_tasks') return await appTasks(input?.date);
@@ -831,7 +831,7 @@ export function initAssistant({ db, audit, dispatch, director, visit, getSetting
     const to = String(process.env.DISPATCH_TO || '6517394548').split(',').map((x) => x.trim()).filter(Boolean);
     for (const chat of to) {
       const ctx = { chatId: chat, tg: chat, planSent: false };
-      await visitFor({ text: `${dayKey.slice(0, 5)} ${/^\d{1,2}:\d{2}$/.test(r.time) ? r.time : ''}\n${r.text}\n${r.pests || ''}\n${r.phone || ''}`, fromSheet: true, auto: true }, ctx);
+      await visitFor({ text: `${dayKey.slice(0, 5)} ${/^\d{1,2}:\d{2}$/.test(r.time) ? r.time : ''}\n${r.text}\n${r.pests || ''}\n${r.phone || ''}${r.price ? `\n${r.price} лей` : ''}`, fromSheet: true, auto: true }, ctx);
     }
   }
   return { proposeFromSheet, handle, handleVoice, onCallback, journalMarkdown, dailyReport, queueList, queueAnswer, dayData };

@@ -38,7 +38,7 @@ import { looksLikeTask, parseTask, staffKeys, TASK_TEMPLATE, zonedIso } from './
 import { editMessage, answerCallback, deleteMessage } from './tgbot.js';
 import { storageOn, uploadMaxBytes, objectKey, headObject, getObject, deleteObject, objectUrl, presign } from './storage.js';
 import { buildRecommendations, PESTS_BY_PROCEDURE } from './recs.js';
-import { handleMgrCommand, initMgrWatch, watchTest, watchTestCleanup, amoPing, runFlow } from './mgrbot.js';
+import { handleMgrCommand, initMgrWatch, watchTest, watchTestCleanup, amoPing, runFlow, amoFindLeads } from './mgrbot.js';
 import { initAssistant, assistantAllowed } from './assistant.js';
 import { initDispatch } from './dispatch.js';
 import { initDirector } from './director.js';
@@ -6810,12 +6810,27 @@ function addrNear(a, b) {
 }
 /** Активная заявка на тот же день с тем же телефоном и адресом (или тем же адресом и клиентом) — возможный дубль. */
 // v147: распределение выездов → заявки: в тему техника в группе (копия) и технику в бот. Повтор не создаёт дубли.
+/** v175: цена выезда, если её нет в таблице: последняя заявка этого клиента (по 8 цифрам телефона), иначе сделка amoCRM. */
+async function guessPrice(phone, text) {
+  const ph8 = last8(phone) || last8(String(text || '').replace(/[^\d]/g, ' ').split(' ').find((w) => w.length >= 8) || '');
+  if (ph8.length !== 8) return null;
+  const rows = await db.query("SELECT phone, price, planned_at, task_no FROM tasks WHERE price IS NOT NULL AND price > 0 AND phone IS NOT NULL ORDER BY created_at DESC LIMIT 3000");
+  const hit = rows.find((r) => last8(r.phone) === ph8);
+  if (hit) return { price: Number(hit.price), src: `из прошлой заявки № ${hit.task_no} этого клиента` };
+  try {
+    const [res] = await amoFindLeads([ph8]);
+    const lead = (res?.found || []).find((l) => l.price > 0);
+    if (lead) return { price: lead.price, src: `из сделки amoCRM «${lead.name}»` };
+  } catch { /* amoCRM недоступна — без неё */ }
+  return null;
+}
 async function tasksFromPlan(plan, who, techs) {
   const m = /^(\d{1,2})\.(\d{1,2})\.(\d{4})$/.exec(String(plan.day || ''));
   if (!m) throw new Error('нет даты плана');
   const binds = await topicBindings();
   const opts = await parseOpts();
-  const out = { created: 0, skipped: 0, failed: [] };
+  const out = { created: 0, skipped: 0, failed: [], guessed: [], noPrice: [] };
+  const hhmm2 = (t) => `${String(Math.floor(Number(t) / 60)).padStart(2, '0')}:${String(Number(t) % 60).padStart(2, '0')}`;
   for (const x of plan.items || []) {
     const t = techs.find((y) => y.key === x.tech);
     if (!t?.tg) continue;
@@ -6838,6 +6853,14 @@ async function tasksFromPlan(plan, who, techs) {
     parsed.pests = parsed.pests || [];
     parsed.comment = parsed.comment || '';
     if (x.pests && !parsed.pests.length) parsed.comment = [parsed.comment, `Вредитель (таблица): ${x.pests}`].filter(Boolean).join('\n');
+    // v175: цена — из «PRET C» таблицы; нет — ищем сами (прошлые заявки клиента, сделка amoCRM) и сообщаем
+    const label = `${hhmm2(x.time)} ${String(x.address || x.text).slice(0, 60)}`;
+    if (Number(x.price) > 0) parsed.price = Number(x.price);
+    else if (!(Number(parsed.price) > 0)) {
+      const g = await guessPrice(x.phone || parsed.phone, x.text).catch(() => null);
+      if (g) { parsed.price = g.price; parsed.comment = [parsed.comment, `💰 Цены нет в таблице — взята ${g.src}. Проверьте.`].filter(Boolean).join('\n'); out.guessed.push(`${label} → ${g.price} лей (${g.src})`); }
+      else out.noPrice.push(label);
+    }
     const key = Object.keys(binds).find((k) => String(binds[k]) === String(t.tg));
     const [chatId, thread] = key ? key.split(':') : [null, null];
     try {
