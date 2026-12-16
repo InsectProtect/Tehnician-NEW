@@ -11,6 +11,8 @@
 // ====================================================================================================
 import crypto from 'node:crypto';
 import { sendMessage, editMessage, escHtml, answerCallback } from './tgbot.js';
+
+const ack = (q, text) => (q?.id ? answerCallback(q.id, text).catch(() => {}) : Promise.resolve());
 import { distKm } from './geoassign.js';
 import { forwardGeocode } from './geo.js';
 
@@ -357,7 +359,8 @@ export function initDispatch({ db, getSetting, audit, isAllowed, makeTasks }) {
     const kb = p.id && p.ok ? { inline_keyboard: [[{ text: '✅ Применить', callback_data: `dspok:${p.id}` }, { text: '✖️ Отмена', callback_data: `dspno:${p.id}` }]] } : undefined;
     for (let i = 0; i < p.text.length; i += 3800) {
       const last = i + 3800 >= p.text.length;
-      await sendMessage(chatId, escHtml(p.text.slice(i, i + 3800)), last && kb ? { replyMarkup: kb } : {});
+      const m = await sendMessage(chatId, escHtml(p.text.slice(i, i + 3800)), last && kb ? { replyMarkup: kb } : {});
+      if (last) p.msg = m;
     }
     return p;
   }
@@ -395,16 +398,16 @@ export function initDispatch({ db, getSetting, audit, isAllowed, makeTasks }) {
     const data = String(q.data || '');
     if (!data.startsWith('dspok:') && !data.startsWith('dspno:')) return false;
     const [who] = await db.query("SELECT tg_id AS id, name, role FROM users WHERE tg_id = $1 AND status = 'active'", [String(q.from?.id)]);
-    if (!who || !isAllowed(who.id)) { await answerCallback(q.id, 'Только Ирина или владелец'); return true; }
+    if (!who || !isAllowed(who.id)) { await ack(q, 'Только Ирина или владелец'); return true; }
     const id = data.slice(6);
     const chatId = q.message?.chat?.id;
     if (data.startsWith('dspno:')) {
       await db.query("UPDATE dispatch_plans SET status = 'cancelled', decided_by = $1, decided_at = $2 WHERE id = $3 AND status = 'new'", [String(who.id), new Date().toISOString(), id]);
-      await answerCallback(q.id, 'Отменено');
+      await ack(q, 'Отменено');
       await editMessage(chatId, q.message.message_id, `${escHtml(q.message.text || '')}\n\n✖️ Отменено`).catch(() => {});
       return true;
     }
-    await answerCallback(q.id, 'Отправляю маршруты…');
+    await ack(q, 'Отправляю маршруты…');
     const r = await apply(id, who);
     await editMessage(chatId, q.message.message_id, `${escHtml(q.message.text || '')}\n\n${escHtml(r.text.split('\n')[0])}`).catch(() => {});
     await sendMessage(chatId, escHtml(r.text));
