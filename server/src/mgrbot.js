@@ -857,10 +857,79 @@ export async function runFlow({ db = null, getSetting, setSetting, force = false
   }
 }
 
+
+// ---------- v176: контрольный звонок после 1-го этапа ----------
+// Схема владельца: 1-й этап → через 5 дней менеджер звонит («как дела?») и записывает на 2-й этап (окно 7–10 дней после 1-го).
+const CTRL_ON = process.env.CTRL_CALLS !== 'off';
+const CTRL_AFTER = Number(process.env.CTRL_AFTER_DAYS || 5);
+const ddmm = (at) => { const p = localParts(at); return `${String(p.d).padStart(2, '0')}.${String(p.m).padStart(2, '0')}`; };
+const last8d = (s) => String(s || '').replace(/\D/g, '').slice(-8);
+export async function runControlCalls({ db, getSetting, setSetting, force = false, dry = false } = {}) {
+  if (!db || (!CTRL_ON && !force)) return { skipped: 'off' };
+  const now = nowSec(); const p = localParts(now);
+  const wd = new Date(Date.UTC(p.y, p.m - 1, p.d)).getUTCDay();
+  if (!force && (wd === 0 || p.hh < FLOW_FROM || p.hh >= FLOW_TO)) return { skipped: 'off_hours' };
+  const today = ymd(now);
+  if (!force && await flowOffDay(getSetting, today)) return { skipped: 'day_off' };
+  if (!(await amoReady())) return { skipped: 'no_amo' };
+  const st = (await getSetting('ctrl_calls').catch(() => null)) || {};
+  const doneMap = st.visits || {};
+  const t0 = todayStart();
+  // выезды, закончившиеся CTRL_AFTER..CTRL_AFTER+4 дня назад (догоняем выходные и пропуски)
+  const from = new Date((t0 - (CTRL_AFTER + 4) * DAY) * 1000).toISOString();
+  const to = new Date((t0 - (CTRL_AFTER - 1) * DAY) * 1000).toISOString();
+  const rows = await db.query(`SELECT v.id, v.finished_at, v.tech_name, v.stage AS vstage, v.pests AS vpests, v.company_name AS vcompany, v.address AS vaddress,
+      t.id AS task_id, t.stage, t.phone, t.address, t.company_name, t.pests, t.crm_lead_id, t.task_no
+    FROM visits v LEFT JOIN tasks t ON t.id = v.task_id
+    WHERE v.status = 'done' AND v.finished_at >= $1 AND v.finished_at < $2 ORDER BY v.finished_at`, [from, to]).catch(() => []);
+  const pick = [];
+  for (const r of rows) {
+    if (doneMap[r.id]) continue;
+    const stage = String(r.vstage || r.stage || '').trim();
+    const m = /^1\s*\/\s*([2-9])/.exec(stage);
+    if (!m) continue;
+    const ph = last8d(r.phone);
+    // 2-й этап уже записан: есть заявка этого клиента, созданная или назначенная после 1-го этапа
+    if (ph.length === 8) {
+      const later = await db.query("SELECT phone FROM tasks WHERE status <> 'cancelled' AND (created_at > $1 OR planned_at > $1) AND id <> $2", [r.finished_at, r.task_id || '']).catch(() => []);
+      if (later.some((x) => last8d(x.phone) === ph)) { doneMap[r.id] = `${today}:booked`; continue; }
+    }
+    pick.push({ ...r, total: Number(m[1]) });
+  }
+  if (!pick.length) { if (!dry) await setSetting('ctrl_calls', { ...st, visits: doneMap, last: new Date().toISOString() }); return { created: 0 }; }
+  const due = t0 + 18 * 3600;
+  const out = []; const watch = (await getSetting('mgr_watch').catch(() => null)) || {}; const leadsMark = { ...(watch.leads || {}) };
+  for (const r of pick.slice(0, 20)) {
+    const fin = Math.floor(Date.parse(r.finished_at) / 1000);
+    const who = r.company_name || r.vcompany || r.address || r.vaddress || 'клиент';
+    let pests = []; try { pests = JSON.parse(r.pests || r.vpests || '[]'); } catch { /* текст */ }
+    let leadId = Number(r.crm_lead_id) || null;
+    if (!leadId && last8d(r.phone).length === 8) {
+      try { const [res] = await amoFindLeads([last8d(r.phone)]); leadId = res?.found?.[0]?.lead_id || null; } catch { /* без сделки */ }
+    }
+    const text = `📞 Контрольный звонок после 1-го этапа: ${who}${r.phone ? `, тел. ${r.phone}` : ''}. Обработка ${ddmm(fin)}${r.tech_name ? ` (мастер ${r.tech_name})` : ''}${Array.isArray(pests) && pests.length ? `, ${pests.join(', ')}` : ''}. Спросить, как дела, и записать на 2-й этап — ${ddmm(fin + 7 * DAY)}–${ddmm(fin + 10 * DAY)}.`;
+    const line = `${who}${r.phone ? ` · ${r.phone}` : ''} — 1-й этап ${ddmm(fin)}, 2-й: ${ddmm(fin + 7 * DAY)}–${ddmm(fin + 10 * DAY)}${leadId ? '' : ' (сделка не найдена — задача без сделки)'}`;
+    if (dry) { out.push(line); continue; }
+    const task = { task_type_id: 1, complete_till: due, responsible_user_id: FLOW_USER, text: `${text} ${CLOSE_RULE}` };
+    if (leadId) { task.entity_id = leadId; task.entity_type = 'leads'; }
+    try { await amoPost('/tasks', [task]); doneMap[r.id] = today; if (leadId) leadsMark[leadId] = today; out.push(line); }
+    catch (e) { console.error('ctrl call', r.id, e.message); }
+  }
+  if (!dry) {
+    await setSetting('ctrl_calls', { ...st, visits: doneMap, last: new Date().toISOString() });
+    if (out.length) {
+      await setSetting('mgr_watch', { ...watch, leads: leadsMark });
+      await sendMessage(FLOW_TG, `📞 <b>Контрольные звонки на сегодня</b> (5 дней после 1-го этапа) — в amoCRM поставил задачи:\n\n${out.map((x, i) => `${i + 1}. ${escHtml(x)}`).join('\n')}\n\nСпросите, как дела, и запишите на 2-й этап в окно 7–10 дней.`).catch(() => {});
+    }
+  }
+  return { created: out.length, list: out };
+}
+
 export function initMgrWatch(ctx) {
   getSettingRef = ctx.getSetting;
   setInterval(() => { runWatch(ctx).catch((e) => console.error('mgr watch:', e.message)); }, 5 * 60000).unref?.();
   setInterval(() => { runFlow(ctx).catch((e) => console.error('mgr flow:', e.message)); }, 10 * 60000).unref?.();
+  setInterval(() => { runControlCalls(ctx).catch((e) => console.error('ctrl calls:', e.message)); }, 15 * 60000).unref?.();
   return {
     /** /obhod — показать, кого обход выберет сейчас (без задач и рассылки). */
     async preview(chatId) {

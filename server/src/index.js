@@ -38,7 +38,7 @@ import { looksLikeTask, parseTask, staffKeys, TASK_TEMPLATE, zonedIso } from './
 import { editMessage, answerCallback, deleteMessage } from './tgbot.js';
 import { storageOn, uploadMaxBytes, objectKey, headObject, getObject, deleteObject, objectUrl, presign } from './storage.js';
 import { buildRecommendations, PESTS_BY_PROCEDURE } from './recs.js';
-import { handleMgrCommand, initMgrWatch, watchTest, watchTestCleanup, amoPing, runFlow, amoFindLeads } from './mgrbot.js';
+import { handleMgrCommand, initMgrWatch, watchTest, watchTestCleanup, amoPing, runFlow, amoFindLeads, runControlCalls } from './mgrbot.js';
 import { initAssistant, assistantAllowed } from './assistant.js';
 import { initDispatch } from './dispatch.js';
 import { initDirector } from './director.js';
@@ -4970,6 +4970,11 @@ route('POST', '/api/admin/mgr-off', async ({ user, body }) => {
   await setSetting('mgr_off', { days });
   await audit(user, body?.off !== false ? 'Выходной менеджера (поток задач)' : 'Выходной менеджера снят', day);
   return { days };
+}, { access: 'admin', pin: false });
+// v176: контрольные звонки после 1-го этапа — предпросмотр/запуск (владелец, pin:false)
+route('POST', '/api/admin/ctrl-calls/run', async ({ user, body }) => {
+  must(user.isOwner, 403, 'Только главный администратор');
+  return runControlCalls({ db, getSetting, setSetting, force: true, dry: body?.dry !== false });
 }, { access: 'admin', pin: false });
 route('POST', '/api/admin/mgr-flow/run', async ({ user, body }) => {
   must(user.isOwner, 403, 'Только главный администратор');
