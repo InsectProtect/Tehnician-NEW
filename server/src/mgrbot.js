@@ -413,6 +413,15 @@ async function openTaskLeads() {
   return new Set(tasks.map((t) => t.entity_id));
 }
 
+/** v178: сделки, по которым нельзя ставить новую задачу: открытая задача ИЛИ любая задача за 30 дней (в т.ч. уже закрытая —
+ * иначе утренний обход снова ставил «новое обращение без ответа» на заявку, которую Ирина уже закрыла). */
+async function busyLeads() {
+  const open = await openTaskLeads();
+  const touched = await recentTaskLeads(30);
+  if (!touched) throw new Error('не удалось проверить прошлые задачи amoCRM — новых не ставлю, чтобы не было дублей');
+  return new Set([...open, ...touched]);
+}
+
 /** Кандидаты: новые обращения без ответа, договоры, повторная обработка. */
 async function watchCandidates() {
   const leads = await pipelineLeads();
@@ -453,15 +462,16 @@ async function watchCandidates() {
 }
 
 async function pickToday(state) {
-  const open = await openTaskLeads();
+  const open = await busyLeads();
   const recent = state.leads || {};
   const cut = ymd(nowSec() - 30 * DAY);
+  const marked = (k) => recent[k] && recent[k] >= cut;
   const seen = new Set();
   return (await watchCandidates())
     .filter((c) => {
-      const id = c.lead.id;
-      if (open.has(id) || seen.has(id) || (recent[id] && recent[id] >= cut)) return false;
-      seen.add(id);
+      const id = c.lead.id; const ct = firstContact(c.lead);
+      if (open.has(id) || seen.has(id) || marked(id) || (ct && (marked(`c${ct}`) || seen.has(`c${ct}`)))) return false;
+      seen.add(id); if (ct) seen.add(`c${ct}`);
       return true;
     })
     .sort((a, b) => a.prio - b.prio || b.price - a.price)
@@ -512,7 +522,7 @@ export async function listCandidates(kind) {
     const seen = new Set(); list = [];
     for (const c of [...con, ...rep]) { if (seen.has(c.lead.id)) continue; seen.add(c.lead.id); list.push(c); }
   }
-  const busy = await openTaskLeads();
+  const busy = await busyLeads();
   const out = list.filter((c) => !busy.has(c.lead.id)).sort((a, b) => a.prio - b.prio || b.price - a.price);
   const contacts = await contactsByIds(out.map((c) => firstContact(c.lead)));
   return out.map((c) => ({ lead_id: c.lead.id, name: cleanName(c.lead.name), phone: phonesOf(contacts.get(firstContact(c.lead)))[0] || '', price: c.price, reason: c.reason, say: c.say, responsible: c.lead.responsible_user_id || null }));
@@ -548,7 +558,7 @@ export const fmtDue = (at) => fmtDate(at);
 export async function assignTasks(items, toUser, due, fromName = 'офиса') {
   const patch = items.filter((c) => c.task_id).map((c) => ({ id: c.task_id, responsible_user_id: Number(toUser), complete_till: due,
     text: `${String(c.text || '').startsWith('Передано') ? '' : `Передано от ${fromName}: `}${c.text || c.reason || 'Связаться'}` }));
-  const busy = await openTaskLeads();
+  const busy = await busyLeads();
   const fresh = items.filter((c) => !c.task_id && c.lead_id && !busy.has(c.lead_id));
   const post = fresh.map((c) => ({ entity_id: c.lead_id, entity_type: 'leads', task_type_id: 1, complete_till: due, responsible_user_id: Number(toUser),
     text: `Передано от ${fromName}: ${c.reason}. ${c.price ? `≈${lei(c.price)}. ` : ''}${c.say ? `Что сказать: «${c.say}» ` : ''}${CLOSE_RULE}` }));
@@ -563,7 +573,7 @@ export async function createListTasks(items, perDay = 15) {
   let day = p.hh < 15 ? dayStart(p.y, p.m, p.d) : dayStart(p.y, p.m, p.d) + DAY + 3600;
   const norm = (at) => { const q = localParts(at); return dayStart(q.y, q.m, q.d); };
   day = norm(day);
-  const busy = await openTaskLeads(); // перепроверка: вдруг задачу уже поставили
+  const busy = await busyLeads(); // перепроверка: открытые и недавние (в т.ч. закрытые) задачи
   const fresh = items.filter((c) => !busy.has(c.lead_id));
   const payload = []; let n = 0;
   for (const c of fresh) {
@@ -623,7 +633,7 @@ export async function runWatch({ db, getSetting, setSetting, force = false, dry 
     const leadsMark = { ...(state.leads || {}) };
     const cut = ymd(nowSec() - 40 * DAY);
     for (const k of Object.keys(leadsMark)) if (leadsMark[k] < cut) delete leadsMark[k];
-    for (const c of picked) leadsMark[c.lead.id] = today;
+    for (const c of picked) { leadsMark[c.lead.id] = today; const ct = firstContact(c.lead); if (ct) leadsMark[`c${ct}`] = today; }
     await setSetting('mgr_watch', { day: today, leads: leadsMark, last: { at: new Date().toISOString(), tasks: ids.length } });
     const to = String(process.env.MGR_WATCH_TO || '').split(',').map((x) => x.trim()).filter(Boolean);
     const rcpt = to.length ? to : (await db.query("SELECT tg_id FROM users WHERE status = 'active' AND role = 'manager'")).map((r) => r.tg_id);
