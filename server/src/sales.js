@@ -117,6 +117,8 @@ export function kpiBonus(cfg, pct, revenue = null, plan = null) {
   // v106: новая система «фикс за KPI»: 0 до выручки min, дальше растёт до amount при 100% плана
   if (cfg.scheme === 'fixed') {
     if (!(B.amount > 0)) return 0;
+    // v179: KPI начинает считаться только с порога cfg.cutoff (% плана); ниже — 0
+    if (cfg.cutoff > 0 && pct < cfg.cutoff) return 0;
     const rev = revenue ?? (plan || 0) * pct / 100;
     const min = B.min > 0 && plan > B.min ? B.min : 0;
     const share = plan > 0 ? (rev - min) / (plan - min) : pct / 100;

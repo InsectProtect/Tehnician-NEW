@@ -65,7 +65,8 @@ function PayoutCard({ d, title = 'К выплате за месяц' }: { d: Sal
   ];
   const kb = c.bonus - (c.over || 0) - (c.milestones_total || 0);
   const fixedScheme = d.cfg.scheme === 'fixed';
-  if (kb) lines.push([fixedScheme ? 'KPI (фикс)' : d.cfg.bonus.mode === 'pct' ? 'Бонус за KPI' : 'Бонус за 100% KPI', kb, fixedScheme ? `максимум ${lei(d.cfg.bonus.amount)} при 100% плана${d.cfg.bonus.min ? ` · рост от ${lei(d.cfg.bonus.min)}` : ''}` : d.cfg.bonus.mode === 'pct' ? `${lei(d.cfg.bonus.amount)} × ${pctS(Math.min(100, c.pct))} выполнения` : undefined]);
+  if (fixedScheme && !kb && d.cfg.cutoff > 0 && c.pct < d.cfg.cutoff && d.cfg.bonus.amount > 0) lines.push(['KPI (фикс)', 0, `начисляется с ${d.cfg.cutoff}% плана · сейчас ${pctS(c.pct)}`]);
+  if (kb) lines.push([fixedScheme ? 'KPI (фикс)' : d.cfg.bonus.mode === 'pct' ? 'Бонус за KPI' : 'Бонус за 100% KPI', kb, fixedScheme ? `максимум ${lei(d.cfg.bonus.amount)} при 100% плана${d.cfg.cutoff > 0 ? ` · с ${d.cfg.cutoff}% плана` : ''}${d.cfg.bonus.min ? ` · рост от ${lei(d.cfg.bonus.min)}` : ''}` : d.cfg.bonus.mode === 'pct' ? `${lei(d.cfg.bonus.amount)} × ${pctS(Math.min(100, c.pct))} выполнения` : undefined]);
   for (const m of c.milestones_all || c.milestones || []) {
     const st = 'state' in m ? m.state : 'paid';
     const by = 'by' in m && m.by ? ` к ${m.by} числу` : '';
@@ -936,12 +937,12 @@ function FactsForm({ d, month, onSaved }: { d: SalesDetail; month: string; onSav
 }
 
 /** v106: таблица «выручка → сколько получит» для системы «Фикс за KPI». */
-function FixedPreview({ plan, salary, amount, min, over }: { plan: number; salary: number; amount: number; min: number; over?: { on: boolean; amount: number; to: number } }) {
+function FixedPreview({ plan, salary, amount, min, over, cutoff = 0 }: { plan: number; salary: number; amount: number; min: number; over?: { on: boolean; amount: number; to: number }; cutoff?: number }) {
   if (!(plan > 0)) return <div className="text-[13px] text-muted">Задайте план — тогда покажу, сколько выйдет.</div>;
   const m = min > 0 && min < plan ? min : 0;
-  const kpi = (rev: number) => Math.round(amount * Math.max(0, Math.min(1, (rev - m) / (plan - m))));
+  const kpi = (rev: number) => (cutoff > 0 && (rev / plan) * 100 < cutoff ? 0 : Math.round(amount * Math.max(0, Math.min(1, (rev - m) / (plan - m)))));
   const ov = (rev: number) => (over?.on && rev > plan ? Math.round(over.amount * Math.min(1, ((rev / plan) * 100 - 100) / Math.max(1, over.to - 100))) : 0);
-  const revs = [...new Set([m || Math.round(plan * 0.5), Math.round((m + plan) / 2), plan, Math.round(plan * 1.1), ...(over?.on ? [Math.round((plan * over.to) / 100)] : [])])];
+  const revs = [...new Set([m || Math.round(plan * 0.5), ...(cutoff > 0 && cutoff < 100 ? [Math.round((plan * cutoff) / 100)] : []), Math.round((m + plan) / 2), plan, Math.round(plan * 1.1), ...(over?.on ? [Math.round((plan * over.to) / 100)] : [])])].sort((a, b) => a - b);
   return (
     <div className="overflow-hidden rounded-2xl bg-fill">
       <div className="grid grid-cols-[1.2fr_1fr_1fr] gap-2 px-3 py-2 font-mono text-[10.5px] uppercase tracking-[0.08em] text-muted"><span>Выручка</span><span className="text-right">KPI</span><span className="text-right">Итого с окладом</span></div>
@@ -1000,7 +1001,8 @@ function ConfigEditor({ tg, d, list, onSaved }: { tg: string; d: SalesDetail; li
               {numF('KPI максимум, лей', c.bonus.amount, (x) => upd({ bonus: { ...c.bonus, amount: x } }))}
               {numF('Рост начинается от, лей выручки', c.bonus.min || 0, (x) => upd({ bonus: { ...c.bonus, min: x } }))}
             </div>
-            <FixedPreview plan={d.calc.plan} salary={c.salary} amount={c.bonus.amount} min={c.bonus.min || 0} over={c.over} />
+            {numF('KPI начинает считаться с, % плана (0 — сразу)', c.cutoff, (x) => upd({ cutoff: Math.min(100, Math.max(0, x)) }))}
+            <FixedPreview plan={d.calc.plan} salary={c.salary} amount={c.bonus.amount} min={c.bonus.min || 0} over={c.over} cutoff={c.cutoff} />
             <div className="text-[12.5px] leading-snug text-muted">Ставка %, лестница K и «Бонус за 100% KPI» в этой системе не используются. Бонус за перевыполнение и супербонусы — работают.</div>
           </div>
         ) : (
@@ -1014,7 +1016,7 @@ function ConfigEditor({ tg, d, list, onSaved }: { tg: string; d: SalesDetail; li
           {numF('Базовый план, MDL/мес', c.base_plan, (x) => upd({ base_plan: x }))}
           {numF('Ставка премии, % выручки', c.rate, (x) => upd({ rate: x }))}
           {numF('Оклад, MDL/мес', c.salary, (x) => upd({ salary: x }))}
-          {numF('Порог отсечки премии, % плана', c.cutoff, (x) => upd({ cutoff: x }))}
+          {c.scheme !== 'fixed' && numF('Порог отсечки премии, % плана', c.cutoff, (x) => upd({ cutoff: x }))}
           {numF('Макс. коэф. одного KPI', c.cap, (x) => upd({ cap: x }))}
           {numF('Штраф за незаполн. заявку, MDL', c.gap_fine, (x) => upd({ gap_fine: x }))}
         </div>
