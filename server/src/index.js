@@ -6858,6 +6858,7 @@ async function tasksFromPlan(plan, who, techs) {
     parsed.pests = parsed.pests || [];
     parsed.comment = parsed.comment || '';
     if (x.pests && !parsed.pests.length) parsed.comment = [parsed.comment, `Вредитель (таблица): ${x.pests}`].filter(Boolean).join('\n');
+    sheetExtras(parsed, x);
     // v175: цена — из «PRET C» таблицы; нет — ищем сами (прошлые заявки клиента, сделка amoCRM) и сообщаем
     const label = `${hhmm2(x.time)} ${String(x.address || x.text).slice(0, 60)}`;
     if (Number(x.price) > 0) parsed.price = Number(x.price);
@@ -6874,6 +6875,26 @@ async function tasksFromPlan(plan, who, techs) {
     } catch (e) { out.failed.push(`${x.address || x.text}: ${e.message}`); }
   }
   return out;
+}
+
+/**
+ * v180: всё из строки таблицы «Ip 2026» должно дойти до техника:
+ * комнаты/площадь («M2/Camere»), этап («NR la etapa»), пометки в скобках «(biscuiți)» и прочие колонки — в комментарий.
+ */
+function sheetExtras(parsed, x) {
+  const add = (line) => { if (line && !String(parsed.comment || '').includes(line)) parsed.comment = [parsed.comment, line].filter(Boolean).join('\n'); };
+  const rm = String(x.rooms || '').trim();
+  if (rm) {
+    const n = Number(rm.replace(',', '.'));
+    if (/m|м/i.test(rm) || n > 20) { if (!parsed.area) parsed.area = /m|м/i.test(rm) ? rm : `${rm} м²`; }
+    else if (n >= 1 && parsed.rooms == null) parsed.rooms = Math.round(n);
+  }
+  if (x.stage && !parsed.stage) parsed.stage = x.stage;
+  // пометки в скобках не прячем в названии/адресе — переносим в комментарий
+  const strip = (v) => String(v || '').replace(/\s*\([^()]{2,80}\)\s*/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  parsed.company = strip(parsed.company); parsed.address = strip(parsed.address) || parsed.address;
+  for (const m of String(x.text || '').matchAll(/\(([^()]{2,80})\)/g)) if (!String(parsed.comment || '').toLowerCase().includes(m[1].trim().toLowerCase())) add(m[1].trim());
+  if (x.note) add(x.note);
 }
 
 /** v158: выезд (обработка) словами через помощника: разбор текста → строка для таблицы «Ip 2026» (заявки техникам идут из таблицы). */
@@ -8074,6 +8095,7 @@ server.listen(PORT, async () => {
   fixTask402().catch((e) => console.error('fixTask402:', e.message));
   annNightOnce().catch((e) => console.error('annNightOnce:', e.message));
   swapKbOnce().catch((e) => console.error('swapKbOnce:', e.message));
+  fixSheetTasksOnce().catch((e) => console.error('fixSheetTasksOnce:', e.message));
   closePosteiOnce().catch((e) => console.error('closePosteiOnce:', e.message));
 });
 
@@ -8095,6 +8117,24 @@ async function closePosteiOnce() {
   await r.handler({ params: { id: VID }, body: { payment: 'later', pay_note: 'по заявке 800 лей · закрыт офисом', early_reason: 'закрыт офисом' }, req: { headers: {} }, user: shapeUser(row), query: new URLSearchParams() });
   await audit({ id: 'bot', name: 'Офис' }, 'Выезд закрыт офисом', 'Str. Poștei 91 · заявка № 457', 'кнопка «Завершить» была выключена в быстром акте (исправлено в v129)');
   console.log('closePosteiOnce: done');
+}
+
+/** v180: разово дописать комнаты/этап/пометки в заявки № 494–501 (распределение 17.12 их не перенесло). Сверка по телефону. */
+async function fixSheetTasksOnce() {
+  if (await getSetting('fix_sheet_v180', null)) return;
+  await setSetting('fix_sheet_v180', { at: now() });
+  const fixes = [[494, '76678025', 1, '1/2'], [495, '79388599', 1, '2/2'], [496, '68163016', 2, '2/2'], [497, '69141871', 3, '2/2'], [498, '60007617', 1, '2/2'], [499, '69019599', null, '2/2'], [500, '60507233', 3, '1/2'], [501, '68360764', null, '', 'biscuiți']];
+  for (const [no, ph, rooms, stage, note] of fixes) {
+    const [t] = await db.query('SELECT * FROM tasks WHERE task_no = $1', [no]);
+    if (!t || last8(t.phone) !== ph) continue;
+    const comment = note && !String(t.comment || '').includes(note) ? [t.comment, note].filter(Boolean).join('\n') : t.comment;
+    const company = String(t.company_name || '').replace(/\s*\([^()]{2,80}\)\s*/g, ' ').trim();
+    await db.query('UPDATE tasks SET rooms = COALESCE(rooms, $1), stage = CASE WHEN COALESCE(stage, \'\') = \'\' THEN $2 ELSE stage END, comment = $3, company_name = $4, updated_at = $5 WHERE id = $6', [rooms, stage, comment || '', company, now(), t.id]);
+    if (t.visit_id) await db.query('UPDATE visits SET rooms = COALESCE(rooms, $1), stage = CASE WHEN COALESCE(stage, \'\') = \'\' THEN $2 ELSE stage END WHERE id = $3 AND status = \'open\'', [rooms, stage, t.visit_id]).catch(() => {});
+    await refreshTaskMsg(t.id).catch(() => {});
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  await audit({ id: 'bot', name: 'Система' }, 'Заявки дополнены из таблицы', '№ 494–501', 'комнаты, этап, пометки (v180)');
 }
 
 /** v149: разово дорисовать кнопку «🔄 Поменять специалиста» на уже висящих в группе активных заявках. */

@@ -93,6 +93,9 @@ async function dayRows(day, techs) {
   const rows = await sheetRows(day.m);
   const head = (rows[0] || []).map((x) => String(x || '').trim().toUpperCase().replace(/\s+/g, ' '));
   const iC = head.indexOf('PRET C'); const iF = head.indexOf('PRET F');
+  // v180: «M2/Camere» (комнаты или площадь), «NR la etapa» (этап), прочие подписанные колонки — в комментарий
+  const iR = head.findIndex((h) => /M2|CAMER/.test(h)); const iS = head.findIndex((h) => /ETAP/.test(h));
+  const known = new Set([0, 1, 2, 3, 4, iC, iF, iR, iS].filter((x) => x >= 0));
   const out = [];
   rows.forEach((r, i) => {
     if (String(r[0] || '').trim() !== day.key) return;
@@ -100,8 +103,10 @@ async function dayRows(day, techs) {
     if (!text) return;
     const tech = techs.find((t) => t.re.test(text));
     const pc = iC >= 0 ? priceNum(r[iC]) : null; const pf = iF >= 0 ? priceNum(r[iF]) : null;
+    const rm = iR >= 0 ? String(r[iR] || '').trim() : ''; const st = iS >= 0 ? String(r[iS] || '').trim() : '';
+    const extra = head.map((h, j) => (!known.has(j) && h && String(r[j] || '').trim() ? `${h}: ${String(r[j]).trim()}` : '')).filter(Boolean).join('; ');
     out.push({ row: i + 1, time: timeOf(r[1]), timeRaw: String(r[1] || ''), text, address: cleanAddress(text, techs), phone: String(r[3] || '').trim(), pests: String(r[4] || '').trim(), tech: tech?.key || null,
-      price: pc ?? pf, price_src: pc ? 'PRET C' : pf ? 'PRET F' : '' });
+      price: pc ?? pf, price_src: pc ? 'PRET C' : pf ? 'PRET F' : '', rooms: rm, stage: /^\d\s*\/\s*\d$/.test(st) ? st.replace(/\s/g, '') : '', note: extra });
   });
   return out;
 }
@@ -332,8 +337,8 @@ export function initDispatch({ db, getSetting, audit, isAllowed, makeTasks }) {
     const night = await nightWorkers(day);
     const s = solve(rows, techs, { dur, start, night });
     const plan = { day: day.key, items: [] };
-    s.free.forEach((r, i) => { if (s.assign[i] && s.assign[i] !== '__none') plan.items.push({ row: r.row, time: r.time, text: r.text, address: r.address, phone: r.phone, pests: r.pests, price: r.price, price_src: r.price_src, tech: s.assign[i], fixed: false, geo: r.geo }); });
-    s.fixed.forEach((r) => plan.items.push({ row: r.row, time: r.time, text: r.text, address: r.address, phone: r.phone, pests: r.pests, price: r.price, price_src: r.price_src, tech: r.tech, fixed: true, geo: r.geo }));
+    s.free.forEach((r, i) => { if (s.assign[i] && s.assign[i] !== '__none') plan.items.push({ row: r.row, time: r.time, text: r.text, address: r.address, phone: r.phone, pests: r.pests, price: r.price, price_src: r.price_src, rooms: r.rooms, stage: r.stage, note: r.note, tech: s.assign[i], fixed: false, geo: r.geo }); });
+    s.fixed.forEach((r) => plan.items.push({ row: r.row, time: r.time, text: r.text, address: r.address, phone: r.phone, pests: r.pests, price: r.price, price_src: r.price_src, rooms: r.rooms, stage: r.stage, note: r.note, tech: r.tech, fixed: true, geo: r.geo }));
     plan.items.sort((a, b) => a.time - b.time);
     const L = [`🗺 План выездов на ${day.key} (время не меняю)`];
     if (night.size) L.push(`🌙 Ночью работал: ${[...night].map((k) => techs.find((t) => t.key === k).name).join(', ')} — ставлю попозже (после ${NIGHT_REST}:00), если можно.`);
