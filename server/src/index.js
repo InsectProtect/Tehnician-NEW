@@ -40,7 +40,7 @@ import { storageOn, uploadMaxBytes, objectKey, headObject, getObject, deleteObje
 import { buildRecommendations, PESTS_BY_PROCEDURE } from './recs.js';
 import { handleMgrCommand, initMgrWatch, watchTest, watchTestCleanup, amoPing, runFlow, amoFindLeads, runControlCalls } from './mgrbot.js';
 import { initAssistant, assistantAllowed } from './assistant.js';
-import { initDispatch } from './dispatch.js';
+import { initDispatch, sheetRows } from './dispatch.js';
 import { initDirector } from './director.js';
 import { initFin } from './fin.js';
 import { initWatch } from './watch.js';
@@ -8096,6 +8096,7 @@ server.listen(PORT, async () => {
   annNightOnce().catch((e) => console.error('annNightOnce:', e.message));
   swapKbOnce().catch((e) => console.error('swapKbOnce:', e.message));
   fixSheetTasksOnce().catch((e) => console.error('fixSheetTasksOnce:', e.message));
+  sheetNotesBackfillOnce().catch((e) => console.error('sheetNotesBackfillOnce:', e.message));
   closePosteiOnce().catch((e) => console.error('closePosteiOnce:', e.message));
 });
 
@@ -8135,6 +8136,37 @@ async function fixSheetTasksOnce() {
     await new Promise((r) => setTimeout(r, 1500));
   }
   await audit({ id: 'bot', name: 'Система' }, 'Заявки дополнены из таблицы', '№ 494–501', 'комнаты, этап, пометки (v180)');
+}
+
+/**
+ * v181: все заявки распределения с 1 декабря сверяются со строками «Ip 2026» (дата + 8 цифр телефона):
+ * дописываются потерянные пометки в скобках, комнаты, этап и прочие колонки (sheetExtras). Активным — обновить сообщение в группе.
+ */
+async function sheetNotesBackfillOnce() {
+  if (await getSetting('sheet_notes_v181', null)) return;
+  const list = await db.query("SELECT * FROM tasks WHERE author LIKE 'Распределение%' AND created_at >= '2026-12-01' ORDER BY created_at");
+  const months = {}; const fixed = [];
+  for (const t of list) {
+    if (!t.planned_at) continue;
+    const [y, mo, d] = dayOf(t.planned_at).split('-');
+    const key = `${d}.${mo}.${y}`;
+    if (!months[mo]) months[mo] = await sheetRows(Number(mo));
+    const rows = months[mo];
+    const head = (rows[0] || []).map((x) => String(x || '').trim().toUpperCase().replace(/\s+/g, ' '));
+    const iR = head.findIndex((h) => /M2|CAMER/.test(h)); const iS = head.findIndex((h) => /ETAP/.test(h));
+    const r = rows.find((x) => String(x[0] || '').trim() === key && last8(x[3]) === last8(t.phone) && last8(t.phone).length === 8);
+    if (!r) continue;
+    const st = iS >= 0 ? String(r[iS] || '').trim() : '';
+    const p = { company: t.company_name || '', address: t.address || '', comment: t.comment || '', rooms: t.rooms, stage: t.stage || '', area: t.area || '' };
+    sheetExtras(p, { text: String(r[2] || ''), rooms: iR >= 0 ? String(r[iR] || '').trim() : '', stage: /^\d\s*\/\s*\d$/.test(st) ? st.replace(/\s/g, '') : '' });
+    if (p.comment === (t.comment || '') && p.company === (t.company_name || '') && p.address === (t.address || '') && (p.rooms ?? null) === (t.rooms ?? null) && p.stage === (t.stage || '') && p.area === (t.area || '')) continue;
+    await db.query('UPDATE tasks SET comment = $1, company_name = $2, address = $3, rooms = $4, stage = $5, area = $6, updated_at = $7 WHERE id = $8', [p.comment, p.company, p.address, p.rooms ?? null, p.stage, p.area, now(), t.id]);
+    fixed.push(t.task_no);
+    if (['new', 'pending', 'in_progress'].includes(t.status) && t.confirm_id) { await refreshTaskMsg(t.id).catch(() => {}); await new Promise((res) => setTimeout(res, 1500)); }
+  }
+  await setSetting('sheet_notes_v181', { at: now(), fixed });
+  if (fixed.length) await audit({ id: 'bot', name: 'Система' }, 'Заявки дополнены из таблицы', `№ ${fixed.join(', ')}`, 'пометки в скобках, комнаты, этап (v181)');
+  console.log(`sheetNotesBackfillOnce: ${fixed.length}/${list.length}`);
 }
 
 /** v149: разово дорисовать кнопку «🔄 Поменять специалиста» на уже висящих в группе активных заявках. */
